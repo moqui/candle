@@ -1318,6 +1318,15 @@ impl CudaStorage {
     }
 
     pub fn transfer_to_device(&self, dst: &CudaDevice) -> Result<Self> {
+        // Between two GPUs, through the host. cudarc's copy there is a peer copy, which a pair of cards without peer
+        // access (two GeForce cards) has the driver stage through the host: it was found not to be ordered on the
+        // destination's stream for a copy of some megabytes (the next kernels there read the buffer's earlier
+        // contents), nor to keep the source's buffer from being freed and reused before it had been read.
+        if !self.device.same_device(dst) {
+            use crate::backend::BackendDevice;
+            let host = self.to_cpu_storage()?;
+            return dst.storage_from_cpu_storage(&host);
+        }
         let dst_stream = dst.cuda_stream();
         let storage_slice = match self.dtype() {
             DType::U8 => {
