@@ -1883,3 +1883,39 @@ fn indexed_moe_forward_cpu() -> Result<()> {
     }
     Ok(())
 }
+
+/// The fused CPU SwiGLU mixture of experts gives the step-by-step indexed matmuls' result.
+#[test]
+fn moe_swiglu_cpu() -> Result<()> {
+    let dev = &Device::Cpu;
+    let (experts, width, n, k, batch, topk) = (5, 256, 256, 512, 3, 2);
+    let stacked =
+        |e: usize, rows: usize, cols: usize, dtype: GgmlDType| -> Result<quantized::QTensor> {
+            let w = Tensor::randn(0f32, 1.0, (e * rows, cols), dev)?;
+            let q = quantized::QTensor::quantize(&w, dtype)?;
+            let storage = quantized::QStorage::from_data(q.data()?, dev, dtype)?;
+            quantized::QTensor::new(storage, (e, rows, cols))
+        };
+    let gate = stacked(experts, width, k, GgmlDType::Q4K)?;
+    let up = stacked(experts, width, k, GgmlDType::Q4K)?;
+    let down = stacked(experts, n, width, GgmlDType::Q5K)?;
+    let x = Tensor::randn(0f32, 1.0, (batch, k), dev)?;
+    let ids = Tensor::from_vec(vec![4u32, 0, 2, 2, 1, 3], (batch, topk), dev)?;
+    let weights = Tensor::from_vec(vec![0.7f32, 0.3, 0.5, 0.5, 0.9, 0.1], (batch, topk), dev)?;
+    let got = quantized::QTensor::moe_swiglu_cpu(&gate, &up, &down, &x, &ids, &weights)?;
+
+    let x3 = x.unsqueeze(1)?;
+    let qm = |q: quantized::QTensor| quantized::QMatMul::from_qtensor(q);
+    let g = qm(gate)?.indexed_moe_forward(&x3, &ids)?;
+    let u = qm(up)?.indexed_moe_forward(&x3, &ids)?;
+    let h = (candle_core::Tensor::silu(&g)? * u)?;
+    let y = qm(down)?.indexed_moe_forward(&h, &ids)?;
+    let want = y.broadcast_mul(&weights.unsqueeze(2)?)?.sum(1)?;
+    let diff = (got - want)?
+        .abs()?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(diff < 1e-3, "{diff}");
+    Ok(())
+}

@@ -853,6 +853,76 @@ impl QTensor {
         self.storage.data()
     }
 
+    /// A whole SwiGLU mixture-of-experts on the CPU, without tensors in between: for `x` `(batch, k)`, its chosen
+    /// experts `ids` `(batch, topk)` and their `weights` `(batch, topk)`,
+    /// `sum_j weights[b][j] * down[e](silu(gate[e] x[b]) * up[e] x[b])` with `e = ids[b][j]`, `(batch, n)`. `gate` and
+    /// `up` are `(experts, width, k)`, `down` `(experts, n, width)`, all on the CPU.
+    pub fn moe_swiglu_cpu(
+        gate: &QTensor,
+        up: &QTensor,
+        down: &QTensor,
+        x: &Tensor,
+        ids: &Tensor,
+        weights: &Tensor,
+    ) -> Result<Tensor> {
+        let (QStorage::Cpu(g), QStorage::Cpu(u), QStorage::Cpu(dn)) =
+            (&gate.storage, &up.storage, &down.storage)
+        else {
+            crate::bail!("moe_swiglu_cpu: the experts must be on the CPU")
+        };
+        let (experts, width, k) = gate.shape.dims3()?;
+        let (d_experts, n, d_width) = down.shape.dims3()?;
+        if up.shape.dims3()? != (experts, width, k) || d_experts != experts || d_width != width {
+            crate::bail!(
+                "moe_swiglu_cpu: gate {:?}, up {:?} and down {:?} do not fit",
+                gate.shape,
+                up.shape,
+                down.shape
+            )
+        }
+        let (batch, xk) = x.dims2()?;
+        let (ids_batch, topk) = ids.dims2()?;
+        if xk != k || ids_batch != batch || weights.dims2()? != (batch, topk) {
+            crate::bail!(
+                "moe_swiglu_cpu: x {:?}, ids {:?} or weights do not fit",
+                x.shape(),
+                ids.shape()
+            )
+        }
+        let lhs = x
+            .to_dtype(crate::DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let ids = ids
+            .to_dtype(crate::DType::U32)?
+            .flatten_all()?
+            .to_vec1::<u32>()?;
+        let w = weights
+            .to_dtype(crate::DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let mut h = vec![0f32; batch * topk * width];
+        let mut hu = vec![0f32; batch * topk * width];
+        g.indexed_matmul_t((experts, width, k), &lhs, 1, &ids, topk, &mut h)?;
+        u.indexed_matmul_t((experts, width, k), &lhs, 1, &ids, topk, &mut hu)?;
+        for (h, u) in h.iter_mut().zip(&hu) {
+            *h = *h / (1.0 + (-*h).exp()) * u;
+        }
+        let mut y = vec![0f32; batch * topk * n];
+        dn.indexed_matmul_t((experts, n, width), &h, topk, &ids, topk, &mut y)?;
+        let mut out = vec![0f32; batch * n];
+        for (b, o) in out.chunks_exact_mut(n).enumerate() {
+            for j in 0..topk {
+                let wj = w[b * topk + j];
+                let yr = &y[(b * topk + j) * n..(b * topk + j + 1) * n];
+                for (o, y) in o.iter_mut().zip(yr) {
+                    *o += wj * y;
+                }
+            }
+        }
+        Tensor::from_vec(out, (batch, n), x.device())
+    }
+
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
         match &self.storage {
             QStorage::Cuda(s) => match (&*x.storage(), &*ids.storage()) {
