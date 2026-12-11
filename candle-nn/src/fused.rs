@@ -93,6 +93,13 @@ pub fn causal_conv1d(
         .apply_op3_no_bwd(&state.contiguous()?, &w.contiguous()?, &op)?;
     let out = both.narrow(0, 0, t * c)?.reshape((t, c))?;
     let state = both.narrow(0, t * c, hist * c)?.reshape((hist, c))?;
+    // The state outlives the output, and a view would keep the output's memory too (a prompt's is the larger part):
+    // then it gets a buffer of its own.
+    let state = if t > hist {
+        state.force_contiguous()?
+    } else {
+        state
+    };
     Ok((out, state))
 }
 
@@ -132,27 +139,34 @@ impl candle::CustomOp3 for CausalConv1d {
             hist,
             silu: act,
         } = *self;
-        let row = |i: usize, ch: usize| {
-            if i < hist {
-                state[i * c + ch]
-            } else {
-                x[(i - hist) * c + ch]
-            }
-        };
         let mut out = vec![0f32; t * c + hist * c];
-        // A decode step's one token: each channel's taps as stored, with no transposition for one use.
+        // A decode step's one token: the taps as stored, tap by tap over the channels, with no transposition for one use.
         if t == 1 {
-            for (ch, o) in out[..c].iter_mut().enumerate() {
-                let mut acc = 0f32;
-                for kk in 0..k {
-                    acc += w[ch * k + kk] * row(hist - (k - 1 - kk) * dilation, ch);
+            // Each tap reads a whole row, of the state or the input: picked once, then a run over the channels.
+            let src = |i: usize| {
+                if i < hist {
+                    &state[i * c..(i + 1) * c]
+                } else {
+                    &x[(i - hist) * c..(i - hist + 1) * c]
                 }
-                *o = if act { silu(acc) } else { acc };
+            };
+            let rows: Vec<&[f32]> = (0..k)
+                .map(|kk| src(hist - (k - 1 - kk) * dilation))
+                .collect();
+            let (o, next) = out.split_at_mut(c);
+            for (kk, r) in rows.iter().enumerate() {
+                for ((o, w), v) in o.iter_mut().zip(w[kk..].iter().step_by(k)).zip(r.iter()) {
+                    *o += w * v;
+                }
             }
-            for i in 0..hist {
-                for ch in 0..c {
-                    out[c + i * c + ch] = row(1 + i, ch);
+            if act {
+                for o in o.iter_mut() {
+                    *o = silu(*o);
                 }
+            }
+            // The state moves on a row: its last hist - 1 rows, then the input's.
+            for (i, dst) in next.chunks_exact_mut(c).enumerate() {
+                dst.copy_from_slice(src(1 + i));
             }
             let n = out.len();
             return Ok((CpuStorage::F32(out), Shape::from(n)));
@@ -198,10 +212,8 @@ impl candle::CustomOp3 for CausalConv1d {
                 .enumerate()
                 .for_each(|(ti, o)| token(ti, o));
         }
-        for i in 0..hist {
-            for ch in 0..c {
-                out[t * c + i * c + ch] = row(t + i, ch);
-            }
+        for (i, dst) in out[t * c..].chunks_exact_mut(c).enumerate() {
+            dst.copy_from_slice(input(t + i));
         }
         let n = out.len();
         Ok((CpuStorage::F32(out), Shape::from(n)))

@@ -83,6 +83,13 @@ pub fn gated_delta_net(
     let state = both
         .narrow(0, t * hv * d, hv * d * d)?
         .reshape((hv, d, d))?;
+    // The state outlives the output, and a view would keep the output's memory too (a prompt's is the larger part):
+    // then it gets a buffer of its own.
+    let state = if t * hv * d > hv * d * d {
+        state.force_contiguous()?
+    } else {
+        state
+    };
     Ok((out, state))
 }
 
@@ -241,21 +248,27 @@ fn rule<const C: usize>(
     }
 }
 
-/// One token's rule, a head at a time on the calling thread, each head's state (`C` = head_dim) updated in place.
+/// One token's rule, a head a task, each head's state (`C` = head_dim) updated in place in its copy.
 fn heads_in_place<const C: usize>(
     (run, state, _t, s_all, o_all): (&Run, &[f32], usize, &mut [f32], &mut [f32]),
 ) {
-    s_all.copy_from_slice(state);
+    // The heads on the pool: a head's state (64 KB at 128) is little arithmetic, but reading and writing it from memory
+    // is the cost, which one thread alone does at a fraction of the memory's speed.
+    use rayon::prelude::*;
     let (s_heads, _) = s_all.as_chunks_mut::<C>();
     let (o_heads, _) = o_all.as_chunks_mut::<C>();
-    let heads = s_heads
+    let (state_heads, _) = state.as_chunks::<C>();
+    s_heads
         .as_chunks_mut::<C>()
         .0
-        .iter_mut()
-        .zip(o_heads.iter_mut());
-    for (h, (s, o)) in heads.enumerate() {
-        run.block_dispatch(h, 0, s, std::slice::from_mut(o));
-    }
+        .par_iter_mut()
+        .zip(o_heads.par_iter_mut())
+        .zip(state_heads.as_chunks::<C>().0.par_iter())
+        .enumerate()
+        .for_each(|(h, ((s, o), before))| {
+            s.copy_from_slice(before);
+            run.block_dispatch(h, 0, s, std::slice::from_mut(o));
+        });
 }
 
 fn cpu_f32(t: &Tensor) -> Result<Vec<f32>> {

@@ -506,8 +506,9 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         dst: &mut [f32],
     ) -> Result<()> {
         use rayon::prelude::*;
-        // Output rows per task: enough for the pool to share out a decode step's few (token, expert) pairs.
-        const ROWS_PER_TASK: usize = 16;
+        // Output rows per task: about 32 KB of weights, so a matrix of short rows (a down projection's) is not cut
+        // into tasks whose scheduling costs as much as their reads, while a decode step's few (token, expert) pairs
+        // still share out over the pool.
         // An expert's rows per task of the expert-major pass.
         const EXPERT_ROWS_PER_TASK: usize = 32;
         if !k.is_multiple_of(T::BLCK_SIZE) || !k.is_multiple_of(T::VecDotType::BLCK_SIZE) {
@@ -518,6 +519,7 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         }
         let kb = k / T::BLCK_SIZE;
         let kxb = k / T::VecDotType::BLCK_SIZE;
+        let rows_per_task = ((32 << 10) / (kb * std::mem::size_of::<T>()).max(1)).clamp(16, 256);
         if self.len() != n_experts * n * kb {
             crate::bail!(
                 "indexed matmul: {} blocks for ({n_experts}, {n}, {k})",
@@ -565,11 +567,11 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         }
         let x_of = |pair: usize| if x_rows == 1 { pair / topk } else { pair };
         if batch < EXPERT_MAJOR_FROM {
-            dst.par_chunks_mut(ROWS_PER_TASK)
+            dst.par_chunks_mut(rows_per_task)
                 .enumerate()
                 .for_each(|(task, out)| {
                     for (i, o) in out.iter_mut().enumerate() {
-                        let at = task * ROWS_PER_TASK + i;
+                        let at = task * rows_per_task + i;
                         let (pair, row) = (at / n, at % n);
                         let expert = ids[pair] as usize;
                         let w = &self[(expert * n + row) * kb..(expert * n + row + 1) * kb];
