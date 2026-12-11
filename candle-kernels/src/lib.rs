@@ -11,6 +11,7 @@ pub enum Id {
     Conv,
     Fill,
     GatedDelta,
+    Hyper,
     Indexing,
     Quantized,
     Reduce,
@@ -19,13 +20,14 @@ pub enum Id {
     Unary,
 }
 
-pub const ALL_IDS: [Id; 12] = [
+pub const ALL_IDS: [Id; 13] = [
     Id::Affine,
     Id::Binary,
     Id::Cast,
     Id::Conv,
     Id::Fill,
     Id::GatedDelta,
+    Id::Hyper,
     Id::Indexing,
     Id::Quantized,
     Id::Reduce,
@@ -75,6 +77,7 @@ mdl!(CAST, Cast);
 mdl!(CONV, Conv);
 mdl!(FILL, Fill);
 mdl!(GATED_DELTA, GatedDelta);
+mdl!(HYPER, Hyper);
 mdl!(INDEXING, Indexing);
 mdl!(QUANTIZED, Quantized);
 mdl!(REDUCE, Reduce);

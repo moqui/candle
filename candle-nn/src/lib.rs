@@ -25,6 +25,7 @@ pub mod encoding;
 pub mod func;
 pub mod gated_delta_net;
 pub mod group_norm;
+pub mod hyper_connection;
 pub mod init;
 pub mod kv_cache;
 pub mod layer_norm;
