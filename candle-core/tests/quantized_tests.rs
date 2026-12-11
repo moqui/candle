@@ -2069,11 +2069,50 @@ fn moe_mmq_forward_cuda() -> Result<()> {
                 .max(0)?
                 .to_scalar::<f32>()?;
             let scale = want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+            // The input quantized a scale per 32 values (MMQ) or per 256 (the CPU): up to about 2% apart on random rows.
             assert!(
-                err < 0.02 * scale,
+                err < 0.03 * scale,
                 "{dtype:?} per choice {per_choice}: {err} of {scale}"
             );
         }
+    }
+    Ok(())
+}
+
+/// One token's product with Q8_0 weights on a CUDA GPU gives the dequantized weights' product: short rows by the gemv
+/// kernels (the input read as f32, to within f32 rounding), longer ones by MMVQ (the input quantized), for row counts
+/// not a multiple of a block's rows.
+#[cfg(feature = "cuda")]
+#[test]
+fn q8_0_gemv_cuda() -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    for (n, k) in [
+        (7, 64),
+        (300, 128),
+        (8192, 256),
+        (64, 2048),
+        (2048, 512),
+        (8192, 256),
+        (260, 8192),
+        (300, 4096),
+        (1000, 2048),
+    ] {
+        let w = Tensor::randn(0f32, 1.0, (n, k), &Device::Cpu)?;
+        let q = quantized::QTensor::quantize(&w, GgmlDType::Q8_0)?;
+        let want_w = q.dequantize(&Device::Cpu)?;
+        let storage = quantized::QStorage::from_data(q.data()?, dev, GgmlDType::Q8_0)?;
+        let qm = quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (n, k))?)?;
+        let x = Tensor::randn(0f32, 1.0, (1, k), &Device::Cpu)?;
+        let want = x.matmul(&want_w.t()?)?;
+        let got = qm.forward(&x.to_device(dev)?)?.to_device(&Device::Cpu)?;
+        let err = (&got - &want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        let scale = want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        let tol = if k <= 256 { 1e-4 } else { 2e-2 };
+        assert!(err < tol * scale.max(1.0), "({n}, {k}): {err} of {scale}");
     }
     Ok(())
 }

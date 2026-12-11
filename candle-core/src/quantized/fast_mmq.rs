@@ -491,17 +491,18 @@ pub fn moe_fwd(
 
     let k_padded = pad(pad(k, MATRIX_ROW_PADDING), 4 * QK8_1);
     let blocks_per_row = k_padded / (4 * QK8_1);
-    let workspace_bytes = (pairs + 128) * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE;
-    let (scratch_ptr, _workspace_guard) = workspace_ensure(&MMQ_WORKSPACE, dev, workspace_bytes)?;
-    let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;
-    const MMQ_X_MAX: usize = 128;
-    const MMQ_Y_MAX: usize = 128;
-    const MAX_SMS: usize = 256;
-    let fixup_bytes = MAX_SMS * MMQ_X_MAX * MMQ_Y_MAX * std::mem::size_of::<f32>();
-    let (fixup_ptr, _fixup_guard) = workspace_ensure(&FIXUP_WORKSPACE, dev, fixup_bytes)?;
+    // The gathered rows in a buffer of the call's own (freed after the kernels on the stream): the shared workspace's
+    // lock ends with the call, before the kernels read it, which another stream on the device could race.
+    // SAFETY: the quantizer writes every gathered row before the kernel reads them; the padding is never summed.
+    let scratch = unsafe { dev.alloc::<u8>((pairs + 128) * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE)? };
+    let scratch_ptr = scratch.device_ptr(&stream).0 as *mut std::ffi::c_void;
+    // The stream-k fixup's partial tiles, likewise the call's own (an SM's tile at most, 128 by 128 f32).
+    let di = get_device_info(dev);
+    // SAFETY: the kernel writes a partial tile before the fixup reads it.
+    let fixup = unsafe { dev.alloc::<f32>(di.nsm.max(1) as usize * 128 * 128)? };
+    let fixup_ptr = fixup.device_ptr(&stream).0 as *mut std::ffi::c_void;
 
     let weight_ptr = qstorage.device_ptr()? as *const std::ffi::c_void;
-    let di = get_device_info(dev);
     // SAFETY: every row of the output is written by the one pair that maps to it.
     let out = unsafe { dev.alloc::<f32>(out_rows * n)? };
     let out_ptr = out.device_ptr(&stream).0 as *mut std::ffi::c_void;
@@ -525,7 +526,7 @@ pub fn moe_fwd(
             stream_ptr,
         );
         launcher(
-            fixup_ptr as *mut std::ffi::c_void,
+            fixup_ptr,
             weight_ptr,
             scratch_ptr as *const std::ffi::c_void,
             ids_dst.device_ptr(&stream).0 as *const i32,

@@ -154,6 +154,62 @@ fn plain_launcher_f32(dtype: GgmlDType) -> Option<PlainLauncher> {
 // Public entry point
 // ---------------------------------------------------------------------------
 
+/// One token's product with Q8_0 weights `(nrows, k)` of short rows, `k` up to 256, by the `gemv` kernels: the f32
+/// input read as it is, without the quantizing pass MMVQ runs first, and several rows to a block of threads. MMVQ's
+/// block a row left a short row's threads mostly idle: Qwen4's 8192 by 256 projection took 8.1 us, now 5.1. `None` for
+/// longer rows, where MMVQ is the faster, and where the input is not aligned for the kernel's vector loads.
+fn gemv_q8_0(
+    qstorage: &QCudaStorage,
+    nrows: usize,
+    k: usize,
+    rhs: &CudaStorage,
+    range: std::ops::Range<usize>,
+) -> Result<Option<CudaStorage>> {
+    use crate::cuda_backend::WrapErr;
+    use cudarc::driver::{DevicePtr, LaunchConfig, PushKernelArg};
+    // Rows of up to 8 Q8_0 blocks: on longer ones MMVQ is the faster.
+    if !k.is_multiple_of(32) || k > 256 || range.len() != k {
+        return Ok(None);
+    }
+    let dev = qstorage.device();
+    let stream = dev.cuda_stream();
+    let x = rhs.as_cuda_slice::<f32>()?.slice(range);
+    if x.device_ptr(&stream).0 % 16 != 0 {
+        return Ok(None);
+    }
+    let nb = k / 32;
+    // About two blocks a thread, 8 to 128 threads a row.
+    let tpr = (nb / 2).next_power_of_two().clamp(8, 128);
+    let name = match tpr {
+        8 => "gemv_q8_0_f32_t8",
+        16 => "gemv_q8_0_f32_t16",
+        32 => "gemv_q8_0_f32_t32",
+        64 => "gemv_q8_0_f32_t64",
+        _ => "gemv_q8_0_f32_t128",
+    };
+    let rows_per_block = 256 / tpr;
+    let func = dev.get_or_load_func(name, &candle_kernels::GEMV)?;
+    // SAFETY: the kernel writes every row.
+    let y = unsafe { dev.alloc::<f32>(nrows)? };
+    let w = qstorage.device_ptr()? as u64;
+    let (n_i, nb_i) = (nrows as i32, nb as i32);
+    let cfg = LaunchConfig {
+        grid_dim: (nrows.div_ceil(rows_per_block) as u32, 1, 1),
+        block_dim: (256, 1, 1),
+        shared_mem_bytes: 0,
+    };
+    let mut b = func.builder();
+    b.arg(&w);
+    b.arg(&x);
+    b.arg(&y);
+    b.arg(&n_i);
+    b.arg(&nb_i);
+    // SAFETY: ffi; the weights are nrows rows of k / 32 Q8_0 blocks, x is k f32 (16-byte aligned), y nrows.
+    unsafe { b.launch(cfg) }.w()?;
+    drop(b);
+    Ok(Some(CudaStorage::wrap_cuda_slice(y, dev.clone())))
+}
+
 /// Try the fast MMVQ path. Returns `Ok(None)` when the fast path is not applicable:
 /// - unsupported quant dtype
 /// - batch too large
@@ -194,6 +250,15 @@ pub fn try_fwd(
         Some(offsets) => offsets,
         None => return Ok(None),
     };
+
+    if b_size == 1 && w_dtype == GgmlDType::Q8_0 && input_dtype == DType::F32 {
+        if let Some(out) = gemv_q8_0(qstorage, nrows, k, rhs, o1..o2)? {
+            let mut out_shape = rhs_l.shape().dims().to_vec();
+            out_shape.pop();
+            out_shape.push(nrows);
+            return Ok(Some((out, out_shape.into())));
+        }
+    }
 
     let dev = qstorage.device();
     let stream_ptr = dev.cuda_stream().cu_stream() as *mut std::ffi::c_void;
