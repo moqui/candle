@@ -1836,3 +1836,50 @@ fn dequantize_iq4_blocks() -> Result<()> {
     }
     Ok(())
 }
+
+/// The CPU's indexed (mixture-of-experts) matmul gives each chosen expert's own quantized matmul, for an input row
+/// per token and per choice.
+#[test]
+fn indexed_moe_forward_cpu() -> Result<()> {
+    let dev = &Device::Cpu;
+    let (experts, n, k, batch, topk) = (5, 64, 256, 3, 2);
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q8_0, GgmlDType::IQ4XS] {
+        let w = Tensor::randn(0f32, 1.0, (experts, n, k), dev)?;
+        // Quantized as rows, then viewed as (experts, n, k), as a GGUF stores experts.
+        let rows = quantized::QTensor::quantize(&w.reshape((experts * n, k))?, dtype)?;
+        let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
+        let qw =
+            quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (experts, n, k))?)?;
+        let ids = Tensor::from_vec(vec![4u32, 0, 2, 2, 1, 3], (batch, topk), dev)?;
+        for x_rows in [1, topk] {
+            let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), dev)?;
+            let got = qw.indexed_moe_forward(&x, &ids)?;
+            assert_eq!(got.dims(), [batch, topk, n]);
+            let ids_v = ids.to_vec2::<u32>()?;
+            for (b, row) in ids_v.iter().enumerate() {
+                for (j, &e) in row.iter().enumerate() {
+                    let xr = x
+                        .get(b)?
+                        .get(if x_rows == 1 { 0 } else { j })?
+                        .unsqueeze(0)?;
+                    // A fresh tensor: quantize reads a view's whole storage, not from its offset.
+                    let we = Tensor::from_vec(
+                        w.get(e as usize)?.flatten_all()?.to_vec1::<f32>()?,
+                        (n, k),
+                        dev,
+                    )?;
+                    let we = quantized::QTensor::quantize(&we, dtype)?;
+                    let want = quantized::QMatMul::from_qtensor(we)?
+                        .forward(&xr)?
+                        .squeeze(0)?;
+                    let diff = (got.get(b)?.get(j)? - want)?
+                        .abs()?
+                        .max(0)?
+                        .to_scalar::<f32>()?;
+                    assert!(diff < 1e-3, "{dtype:?} x_rows {x_rows} ({b}, {j}): {diff}");
+                }
+            }
+        }
+    }
+    Ok(())
+}

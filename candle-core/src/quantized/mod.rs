@@ -456,6 +456,18 @@ pub trait QuantizedType: Send + Sync {
     fn dtype(&self) -> GgmlDType;
     fn matmul_t(&self, mkn: (usize, usize, usize), lhs: &[f32], dst: &mut [f32]) -> Result<()>;
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()>;
+    /// The mixture-of-experts product on the CPU: `self` is `(experts, n, k)`, `lhs` is `(batch, x_rows, k)` with
+    /// `x_rows` 1 or `topk`, `ids` is `(batch, topk)`; `dst` `(batch, topk, n)` gets each chosen expert's rows times its
+    /// input row.
+    fn indexed_matmul_t(
+        &self,
+        shape: (usize, usize, usize),
+        lhs: &[f32],
+        x_rows: usize,
+        ids: &[u32],
+        topk: usize,
+        dst: &mut [f32],
+    ) -> Result<()>;
     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage>;
     fn dequantize(&self, elem_count: usize) -> Result<CpuStorage>;
     fn storage_size_in_bytes(&self) -> usize;
@@ -474,6 +486,62 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
     }
     fn matmul_t_f16(&self, mkn: (usize, usize, usize), lhs: &[f16], dst: &mut [f16]) -> Result<()> {
         k_quants::matmul_f16(mkn, lhs, self.as_slice(), dst)
+    }
+
+    fn indexed_matmul_t(
+        &self,
+        (n_experts, n, k): (usize, usize, usize),
+        lhs: &[f32],
+        x_rows: usize,
+        ids: &[u32],
+        topk: usize,
+        dst: &mut [f32],
+    ) -> Result<()> {
+        use rayon::prelude::*;
+        // Output rows per task: enough for the pool to share out a decode step's few (token, expert) pairs.
+        const ROWS_PER_TASK: usize = 16;
+        if !k.is_multiple_of(T::BLCK_SIZE) || !k.is_multiple_of(T::VecDotType::BLCK_SIZE) {
+            crate::bail!(
+                "indexed matmul: k {k} is not whole blocks of {:?}",
+                T::DTYPE
+            )
+        }
+        let kb = k / T::BLCK_SIZE;
+        let kxb = k / T::VecDotType::BLCK_SIZE;
+        if self.len() != n_experts * n * kb {
+            crate::bail!(
+                "indexed matmul: {} blocks for ({n_experts}, {n}, {k})",
+                self.len()
+            )
+        }
+        if topk == 0 || !ids.len().is_multiple_of(topk) {
+            crate::bail!("indexed matmul: {} ids for top {topk}", ids.len())
+        }
+        let batch = ids.len() / topk;
+        if lhs.len() != batch * x_rows * k || dst.len() != batch * topk * n {
+            crate::bail!("indexed matmul: input or output does not fit {batch} rows of {topk}")
+        }
+        if let Some(&e) = ids.iter().find(|&&e| e as usize >= n_experts) {
+            crate::bail!("indexed matmul: expert {e} of {n_experts}")
+        }
+        // Each input row quantized once, for all the experts that read it.
+        let mut xq = vec![T::VecDotType::zeros(); batch * x_rows * kxb];
+        xq.par_chunks_mut(kxb)
+            .zip(lhs.par_chunks(k))
+            .for_each(|(q, x)| T::VecDotType::from_float(x, q));
+        dst.par_chunks_mut(ROWS_PER_TASK)
+            .enumerate()
+            .for_each(|(task, out)| {
+                for (i, o) in out.iter_mut().enumerate() {
+                    let at = task * ROWS_PER_TASK + i;
+                    let (pair, row) = (at / n, at % n);
+                    let expert = ids[pair] as usize;
+                    let x = if x_rows == 1 { pair / topk } else { pair };
+                    let w = &self[(expert * n + row) * kb..(expert * n + row + 1) * kb];
+                    *o = T::vec_dot(k, w, &xq[x * kxb..(x + 1) * kxb]);
+                }
+            });
+        Ok(())
     }
 
     fn embedding(&self, ids: &[u32], rows: usize, hidden: usize) -> Result<CpuStorage> {
@@ -803,13 +871,33 @@ impl QTensor {
                         false,
                     ))
                 }
-                _ => {
-                    panic!("Non-cuda indexed_moe_forward is not implemented!");
-                }
+                _ => crate::bail!("indexed_moe_forward: CUDA weights need CUDA inputs"),
             },
-            _ => {
-                panic!("indexed_moe_forward is not implemented in this platform!");
+            QStorage::Cpu(s) => {
+                let (n_experts, n, k) = self.shape.dims3()?;
+                let (batch, x_rows, xk) = x.dims3()?;
+                let (ids_batch, topk) = ids.dims2()?;
+                if xk != k || ids_batch != batch || (x_rows != 1 && x_rows != topk) {
+                    crate::bail!(
+                        "indexed_moe_forward: input {:?} and ids {:?} do not fit weights {:?}",
+                        x.shape(),
+                        ids.shape(),
+                        self.shape
+                    )
+                }
+                let lhs = x
+                    .to_dtype(crate::DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+                let ids = ids
+                    .to_dtype(crate::DType::U32)?
+                    .flatten_all()?
+                    .to_vec1::<u32>()?;
+                let mut dst = vec![0f32; batch * topk * n];
+                s.indexed_matmul_t((n_experts, n, k), &lhs, x_rows, &ids, topk, &mut dst)?;
+                Tensor::from_vec(dst, (batch, topk, n), x.device())
             }
+            QStorage::Metal(_) => crate::bail!("indexed_moe_forward is not implemented on Metal"),
         }
     }
 
