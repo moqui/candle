@@ -210,21 +210,24 @@ fn rule<const C: usize>(
     let blocks = d / C;
     // Each task's block of the state after the tokens, and its outputs.
     type Block<const C: usize> = Vec<[f32; C]>;
-    let parts: Vec<(Block<C>, Block<C>)> = (0..hv * blocks)
-        .into_par_iter()
-        .map(|task| {
-            let (h, j0) = (task / blocks, (task % blocks) * C);
-            let mut s: Block<C> = (0..d)
-                .map(|i| {
-                    let at = h * d * d + i * d + j0;
-                    state[at..at + C].try_into().expect("C values")
-                })
-                .collect();
-            let mut o = vec![[0f32; C]; t];
-            run.block_dispatch(h, j0, &mut s, &mut o);
-            (s, o)
-        })
-        .collect();
+    let task = |task: usize| {
+        let (h, j0) = (task / blocks, (task % blocks) * C);
+        let mut s: Block<C> = (0..d)
+            .map(|i| {
+                let at = h * d * d + i * d + j0;
+                state[at..at + C].try_into().expect("C values")
+            })
+            .collect();
+        let mut o = vec![[0f32; C]; t];
+        run.block_dispatch(h, j0, &mut s, &mut o);
+        (s, o)
+    };
+    // A decode step's one token is too little work to share out: the pool's wake-up would cost more.
+    let parts: Vec<(Block<C>, Block<C>)> = if t > 1 {
+        (0..hv * blocks).into_par_iter().map(task).collect()
+    } else {
+        (0..hv * blocks).map(task).collect()
+    };
     for (task, (s, o)) in parts.iter().enumerate() {
         let (h, j0) = (task / blocks, (task % blocks) * C);
         for (i, src) in s.iter().enumerate() {
@@ -235,6 +238,23 @@ fn rule<const C: usize>(
             let at = (ti * hv + h) * d + j0;
             o_all[at..at + C].copy_from_slice(src);
         }
+    }
+}
+
+/// One token's rule, a head at a time on the calling thread, each head's state (`C` = head_dim) updated in place.
+fn heads_in_place<const C: usize>(
+    (run, state, _t, s_all, o_all): (&Run, &[f32], usize, &mut [f32], &mut [f32]),
+) {
+    s_all.copy_from_slice(state);
+    let (s_heads, _) = s_all.as_chunks_mut::<C>();
+    let (o_heads, _) = o_all.as_chunks_mut::<C>();
+    let heads = s_heads
+        .as_chunks_mut::<C>()
+        .0
+        .iter_mut()
+        .zip(o_heads.iter_mut());
+    for (h, (s, o)) in heads.enumerate() {
+        run.block_dispatch(h, 0, s, std::slice::from_mut(o));
     }
 }
 
@@ -282,22 +302,27 @@ impl candle::CustomOp3 for GatedDeltaNet {
         let mut qk = vec![0f32; t * 2 * hk * d];
         let mut beta = vec![0f32; t * hv];
         let mut decay = vec![0f32; t * hv];
-        qk.par_chunks_mut(2 * hk * d)
-            .zip(beta.par_chunks_mut(hv).zip(decay.par_chunks_mut(hv)))
-            .enumerate()
-            .for_each(|(ti, (dst, (beta, decay)))| {
-                let row = &qkv[ti * width..ti * width + 2 * hk * d];
-                for (src, dst) in row.chunks_exact(d).zip(dst.chunks_exact_mut(d)) {
-                    let n = (src.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
-                    for (o, v) in dst.iter_mut().zip(src) {
-                        *o = v / n;
-                    }
+        let prepare = |ti: usize, dst: &mut [f32], beta: &mut [f32], decay: &mut [f32]| {
+            let row = &qkv[ti * width..ti * width + 2 * hk * d];
+            for (src, dst) in row.chunks_exact(d).zip(dst.chunks_exact_mut(d)) {
+                let n = (src.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                for (o, v) in dst.iter_mut().zip(src) {
+                    *o = v / n;
                 }
-                for h in 0..hv {
-                    beta[h] = sigmoid(ba[ti * 2 * hv + h]);
-                    decay[h] = (softplus(ba[ti * 2 * hv + hv + h] + dt_bias[h]) * a[h]).exp();
-                }
-            });
+            }
+            for h in 0..hv {
+                beta[h] = sigmoid(ba[ti * 2 * hv + h]);
+                decay[h] = (softplus(ba[ti * 2 * hv + hv + h] + dt_bias[h]) * a[h]).exp();
+            }
+        };
+        if t > 1 {
+            qk.par_chunks_mut(2 * hk * d)
+                .zip(beta.par_chunks_mut(hv).zip(decay.par_chunks_mut(hv)))
+                .enumerate()
+                .for_each(|(ti, (dst, (beta, decay)))| prepare(ti, dst, beta, decay));
+        } else {
+            prepare(0, &mut qk, &mut beta, &mut decay);
+        }
         let run = Run {
             qk: &qk,
             qkv,
@@ -315,13 +340,16 @@ impl candle::CustomOp3 for GatedDeltaNet {
         let (o_all, s_all) = out.split_at_mut(t * hv * d);
         let blocks = (&run, state, t, s_all, &mut *o_all);
         match d {
+            // A decode step: each head whole, in place in the state's copy, with no blocks gathered and put back.
+            128 if t == 1 => heads_in_place::<128>(blocks),
+            64 if t == 1 => heads_in_place::<64>(blocks),
             d if d % COLS == 0 => rule::<COLS>(blocks),
             d if d % 16 == 0 => rule::<16>(blocks),
             d if d % 8 == 0 => rule::<8>(blocks),
             d if d % 4 == 0 => rule::<4>(blocks),
             _ => rule::<1>(blocks),
         }
-        o_all.par_chunks_mut(d).enumerate().for_each(|(th, o)| {
+        let finish = |(th, o): (usize, &mut [f32])| {
             let (ti, h) = (th / hv, th % hv);
             let rms = (o.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
             let zs = &z[ti * hv * d + h * d..ti * hv * d + (h + 1) * d];
@@ -333,7 +361,12 @@ impl candle::CustomOp3 for GatedDeltaNet {
                 };
                 *dst = *dst / rms * nj * gate;
             }
-        });
+        };
+        if t > 1 {
+            o_all.par_chunks_mut(d).enumerate().for_each(finish);
+        } else {
+            o_all.chunks_mut(d).enumerate().for_each(finish);
+        }
         let n = out.len();
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }

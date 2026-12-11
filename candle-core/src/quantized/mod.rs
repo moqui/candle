@@ -18,6 +18,8 @@ pub mod k_quants;
 pub mod metal;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod moe_x86;
+#[cfg(target_arch = "x86_64")]
+mod quantize_x86;
 pub mod repack;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod repack_x86;

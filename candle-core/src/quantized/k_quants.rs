@@ -653,6 +653,10 @@ impl GgmlType for BlockQ8_0 {
 
         #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
         {
+            #[cfg(target_arch = "x86_64")]
+            if super::quantize_x86::q8_0(xs, ys) {
+                return;
+            }
             let k = xs.len();
             debug_assert!(
                 k.is_multiple_of(Self::BLCK_SIZE),
@@ -2360,6 +2364,10 @@ impl GgmlType for BlockQ8K {
         #[cfg(target_feature = "neon")]
         return super::neon::quantize_row_q8k(xs, ys);
 
+        #[cfg(target_arch = "x86_64")]
+        if super::quantize_x86::q8k(xs, ys) {
+            return;
+        }
         let k = xs.len();
         debug_assert!(
             k.is_multiple_of(QK_K),

@@ -18,8 +18,8 @@ fn run(device: &Device) -> Result<()> {
     let r = |shape: &[usize]| Tensor::randn(0f32, 1.0, shape, device);
 
     // The convolution: taps 4, dilation 1 and 3, against a direct sum over the padded rows.
-    for (dil, act) in [(1, true), (3, false)] {
-        let (t, c, k) = (5, 70, 4);
+    for (dil, act, t) in [(1, true, 5), (3, false, 5), (1, true, 1), (3, false, 1)] {
+        let (c, k) = (70, 4);
         let hist = (k - 1) * dil;
         let (x, state, w) = (r(&[t, c])?, r(&[hist, c])?, r(&[c, k])?);
         let (out, new_state) = causal_conv1d(&x, &state, &w, dil, act)?;
@@ -98,12 +98,23 @@ fn fused_cuda() -> Result<()> {
 /// The gated attention ops against plain tensor arithmetic: per-head RMS norms, NeoX rotary on the first `rot` dims,
 /// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
 fn attention(device: &Device) -> Result<()> {
-    attention_of(device, 4, 2, 64, 16)?;
-    // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
-    attention_of(device, 16, 2, 256, 64)
+    // A prompt's few tokens, and a decode step's one.
+    for t in [3, 1] {
+        attention_of(device, t, 4, 2, 64, 16)?;
+        // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
+        attention_of(device, t, 16, 2, 256, 64)?;
+    }
+    Ok(())
 }
 
-fn attention_of(device: &Device, h: usize, hk: usize, d: usize, rot: usize) -> Result<()> {
+fn attention_of(
+    device: &Device,
+    t: usize,
+    h: usize,
+    hk: usize,
+    d: usize,
+    rot: usize,
+) -> Result<()> {
     use candle_nn::fused::{attention_gated, kv_write, qk_norm_rope, AttentionShape};
     let shape = AttentionShape {
         heads: h,
@@ -111,7 +122,7 @@ fn attention_of(device: &Device, h: usize, hk: usize, d: usize, rot: usize) -> R
         head_dim: d,
         rot,
     };
-    let (t, pos0, cap, eps, theta) = (3, 5, 16, 1e-6f32, 10_000f64);
+    let (pos0, cap, eps, theta) = (5, 16, 1e-6f32, 10_000f64);
     let r = |s: &[usize]| Tensor::randn(0f32, 1.0, s, device);
     let (qg, k, v) = (r(&[t, h * 2 * d])?, r(&[t, hk * d])?, r(&[t, hk, d])?);
     let (qn, kn) = (r(&[d])?, r(&[d])?);

@@ -3,7 +3,6 @@ use candle_nn::gated_delta_net::{gated_delta_net, GatedDeltaNetConfig};
 
 const HK: usize = 2;
 const HV: usize = 4;
-const T: usize = 5;
 
 fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
@@ -11,7 +10,7 @@ fn sigmoid(x: f32) -> f32 {
 
 /// The rule a scalar at a time, written from the formulas in the module doc.
 #[allow(clippy::too_many_arguments)]
-fn reference<const D: usize>(
+fn reference<const D: usize, const T: usize>(
     qkv: &[f32],
     ba: &[f32],
     z: &[f32],
@@ -64,7 +63,7 @@ fn reference<const D: usize>(
     (out, s)
 }
 
-fn run<const D: usize>(device: &Device) -> Result<()> {
+fn run<const D: usize, const T: usize>(device: &Device) -> Result<()> {
     let cpu = &Device::Cpu;
     let r = |shape: &[usize], scale: f64| -> Result<Tensor> {
         (Tensor::randn(0f32, 1.0, shape, cpu)? * scale)?.to_dtype(candle::DType::F32)
@@ -85,7 +84,7 @@ fn run<const D: usize>(device: &Device) -> Result<()> {
         gate_silu: false,
     };
     let v = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-    let (want_out, want_state) = reference::<D>(
+    let (want_out, want_state) = reference::<D, T>(
         &v(&qkv),
         &v(&ba),
         &v(&z),
@@ -119,9 +118,9 @@ fn run<const D: usize>(device: &Device) -> Result<()> {
     close(&v(&out), &want_out, "out");
     close(&v(&new_state), &want_state, "state");
     let (o1, s1) = gated_delta_net(
-        &on(&qkv.narrow(0, 0, 2)?),
-        &on(&ba.narrow(0, 0, 2)?),
-        &on(&z.narrow(0, 0, 2)?),
+        &on(&qkv.narrow(0, 0, T - 1)?),
+        &on(&ba.narrow(0, 0, T - 1)?),
+        &on(&z.narrow(0, 0, T - 1)?),
         &on(&dt_bias),
         &on(&a),
         &on(&norm),
@@ -129,9 +128,9 @@ fn run<const D: usize>(device: &Device) -> Result<()> {
         cfg,
     )?;
     let (o2, s2) = gated_delta_net(
-        &on(&qkv.narrow(0, 2, T - 2)?),
-        &on(&ba.narrow(0, 2, T - 2)?),
-        &on(&z.narrow(0, 2, T - 2)?),
+        &on(&qkv.narrow(0, T - 1, 1)?),
+        &on(&ba.narrow(0, T - 1, 1)?),
+        &on(&z.narrow(0, T - 1, 1)?),
         &on(&dt_bias),
         &on(&a),
         &on(&norm),
@@ -149,16 +148,17 @@ fn run<const D: usize>(device: &Device) -> Result<()> {
 
 #[test]
 fn gated_delta_net_cpu() -> Result<()> {
-    // Heads of a whole number of the CPU's 32-column blocks, and of 4 and 16.
-    run::<64>(&Device::Cpu)?;
-    run::<12>(&Device::Cpu)?;
-    run::<48>(&Device::Cpu)
+    // Heads of a whole number of the CPU's 32-column blocks, and of 4 and 16. Each run also checks the tokens as a
+    // prompt and then a decode step's one.
+    run::<64, 5>(&Device::Cpu)?;
+    run::<12, 5>(&Device::Cpu)?;
+    run::<48, 5>(&Device::Cpu)
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn gated_delta_net_cuda() -> Result<()> {
-    run::<64>(&Device::new_cuda(0)?)
+    run::<64, 5>(&Device::new_cuda(0)?)
 }
 
 /// The CPU rule's time for a prompt at Qwen4's shape: `cargo test --release -p candle-nn --test gated_delta_net -- --ignored --nocapture`.

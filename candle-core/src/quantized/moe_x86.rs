@@ -113,6 +113,7 @@ pub(crate) fn supported(dtype: GgmlDType) -> bool {
             is_x86_feature_detected!("avx512f")
                 && is_x86_feature_detected!("avx512bw")
                 && is_x86_feature_detected!("avx512vnni")
+                && is_x86_feature_detected!("f16c")
         })
 }
 
@@ -335,6 +336,15 @@ pub(crate) unsafe fn moe_swiglu(
     );
     let prepared = prepare_rows(down.dtype, &h, width);
     drop(h);
+    // Each expert's (token, weight) for its pairs, once rather than in the products' loop.
+    let tokens: Vec<Vec<(usize, f32)>> = pairs
+        .iter()
+        .map(|p| {
+            p.iter()
+                .map(|&pair| (pair as usize / topk, weights[pair as usize]))
+                .collect()
+        })
+        .collect();
     // Down, a slice of the output's rows a task for every expert, weighted into `out`.
     let out_at = out.as_mut_ptr() as usize;
     (0..n.div_ceil(DOWN_ROWS_PER_TASK))
@@ -353,13 +363,16 @@ pub(crate) unsafe fn moe_swiglu(
                     dots.resize(rows.len() * acts.len(), 0f32);
                     down.rows(expert * n, rows.clone(), kbw, ptrs);
                     rows_dots(down.dtype, ptrs, kbw, acts, unpacked, dots);
-                    for (i, row) in rows.clone().enumerate() {
-                        for (j, &pair) in pairs.iter().enumerate() {
-                            let p = pair as usize;
-                            // SAFETY: the output's rows of this slice belong to this task alone, for every token;
-                            // the index is within `out`, `batch * n` long.
-                            *(out_at as *mut f32).add(p / topk * n + row) +=
-                                weights[p] * dots[i * acts.len() + j];
+                    let np = acts.len();
+                    for (j, &(token, w)) in tokens[expert].iter().enumerate() {
+                        // SAFETY: the output's rows of this slice belong to this task alone, for every token;
+                        // they are within `out`, `batch * n` long.
+                        let o = std::slice::from_raw_parts_mut(
+                            (out_at as *mut f32).add(token * n + rows.start),
+                            rows.len(),
+                        );
+                        for (i, o) in o.iter_mut().enumerate() {
+                            *o += w * dots[i * np + j];
                         }
                     }
                 }
@@ -445,32 +458,145 @@ unsafe fn dots<const N: usize>(row: &[Unpacked], acts: [&[Act]; N]) -> [f32; N] 
     out
 }
 
-/// Superblock `b` of the row at `row` unpacked: the values in natural order, then moved to the lane layout.
+/// Superblock `b` of the row at `row` unpacked straight to the lane layout: each lane's dword of packed bytes picked
+/// by a two-register permute, its nibble (and Q5_K's fifth bit, Q6_K's two high bits) shifted out per lane.
+#[target_feature(enable = "avx512f,avx512bw,f16c")]
 unsafe fn unpack(dtype: GgmlDType, row: *const u8, b: usize, u: &mut Unpacked) {
-    let mut natural = Unpacked::ZERO;
     match dtype {
         GgmlDType::Q4K => {
             let blk = &*(row as *const BlockQ4K).add(b);
-            natural_k4(&blk.qs, None, &mut natural.q);
-            factors_k4(&blk.scales, blk.d.to_f32(), blk.dmin.to_f32(), u);
+            lanes_k4(&blk.qs, None, &mut u.q);
+            factors_k4(
+                &blk.scales,
+                f16_bits(blk.d.to_bits()),
+                f16_bits(blk.dmin.to_bits()),
+                u,
+            );
         }
         GgmlDType::Q5K => {
             let blk = &*(row as *const BlockQ5K).add(b);
-            natural_k4(&blk.qs, Some(&blk.qh), &mut natural.q);
-            factors_k4(&blk.scales, blk.d.to_f32(), blk.dmin.to_f32(), u);
+            lanes_k4(&blk.qs, Some(&blk.qh), &mut u.q);
+            factors_k4(
+                &blk.scales,
+                f16_bits(blk.d.to_bits()),
+                f16_bits(blk.dmin.to_bits()),
+                u,
+            );
         }
         GgmlDType::Q6K => {
             let blk = &*(row as *const BlockQ6K).add(b);
-            natural_q6k(blk, &mut natural.q);
-            let d = blk.d.to_f32();
-            for l in 0..16 {
-                u.sc[l] = d * blk.scales[l] as f32;
-                u.mn[l] = 32.0 * u.sc[l];
-            }
+            lanes_q6k(blk, &mut u.q);
+            let d = f16_bits(blk.d.to_bits());
+            let sc = _mm512_mul_ps(
+                _mm512_cvtepi32_ps(_mm512_cvtepi8_epi32(_mm_loadu_si128(
+                    blk.scales.as_ptr() as *const _
+                ))),
+                _mm512_set1_ps(d),
+            );
+            _mm512_store_ps(u.sc.as_mut_ptr(), sc);
+            _mm512_store_ps(u.mn.as_mut_ptr(), _mm512_mul_ps(sc, _mm512_set1_ps(32.0)));
         }
         _ => unreachable!("supported() gates dtypes"),
     }
-    to_lanes(&natural.q, sources_of(layout(dtype)), &mut u.q);
+}
+
+#[inline]
+#[target_feature(enable = "f16c")]
+unsafe fn f16_bits(bits: u16) -> f32 {
+    _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(bits as i32)))
+}
+
+/// For group `z`, the index of each lane's dword among the packed bytes it is cut from (`qs` for Q4_K and Q5_K, `ql`
+/// for Q6_K), and among the high bits (`qh`).
+const fn packed_sources(layout: Layout) -> ([[u32; 16]; 4], [[u32; 16]; 4]) {
+    let (mut lo, mut hi) = ([[0u32; 16]; 4], [[0u32; 16]; 4]);
+    let mut z = 0;
+    while z < 4 {
+        let mut l = 0;
+        while l < 16 {
+            let (a, b) = match layout {
+                // Sub-block l / 2 is chunk l / 4's low or high nibbles; its dword 2z + l % 2.
+                Layout::K4 => ((l / 4) * 8 + 2 * z + l % 2, 2 * z + l % 2),
+                // Sub-block l (16 values) is in half l / 8, at ql byte (l % 4) * 16 and qh byte (l % 2) * 16.
+                Layout::K6 => (
+                    (l / 8) * 16 + (l % 4) * 4 + z,
+                    (l / 8) * 8 + (l % 2) * 4 + z,
+                ),
+            };
+            lo[z][l] = a as u32;
+            hi[z][l] = b as u32;
+            l += 1;
+        }
+        z += 1;
+    }
+    (lo, hi)
+}
+
+const PACKED_K4: ([[u32; 16]; 4], [[u32; 16]; 4]) = packed_sources(Layout::K4);
+const PACKED_K6: ([[u32; 16]; 4], [[u32; 16]; 4]) = packed_sources(Layout::K6);
+
+// Q4_K, Q5_K: sub-block s is chunk s / 2's low (even s) or high (odd s) nibbles, its fifth bit Q5_K's bit s of qh.
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn lanes_k4(qs: &[u8; QK_K / 2], qh: Option<&[u8; QK_K / 8]>, out: &mut [u8; QK_K]) {
+    let (q0, q1) = (
+        _mm512_loadu_si512(qs.as_ptr() as *const _),
+        _mm512_loadu_si512(qs.as_ptr().add(64) as *const _),
+    );
+    let low = _mm512_set1_epi8(0x0F);
+    let high_nibble: __mmask16 = 0xCCCC; // lanes l with (l / 2) odd
+    let qh = qh.map(|qh| _mm512_castsi256_si512(_mm256_loadu_si256(qh.as_ptr() as *const _)));
+    let bit = _mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+    for z in 0..4 {
+        let v = _mm512_permutex2var_epi32(
+            q0,
+            _mm512_loadu_si512(PACKED_K4.0[z].as_ptr() as *const _),
+            q1,
+        );
+        let lo = _mm512_and_si512(v, low);
+        let hi = _mm512_and_si512(_mm512_srli_epi32(v, 4), low);
+        let mut q = _mm512_mask_blend_epi32(high_nibble, lo, hi);
+        if let Some(qh) = qh {
+            let h = _mm512_permutexvar_epi32(
+                _mm512_loadu_si512(PACKED_K4.1[z].as_ptr() as *const _),
+                qh,
+            );
+            let h = _mm512_and_si512(_mm512_srlv_epi32(h, bit), _mm512_set1_epi8(1));
+            q = _mm512_or_si512(q, _mm512_slli_epi32(h, 4));
+        }
+        _mm512_store_si512(out.as_mut_ptr().add(z * 64) as *mut _, q);
+    }
+}
+
+// Q6_K: in each half of 128, ql's low nibbles hold values 0..64 and its high ones 64..128; qh two bits a value, from
+// bit 2 * ((v % 128) / 32).
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn lanes_q6k(blk: &BlockQ6K, out: &mut [u8; QK_K]) {
+    let (l0, l1) = (
+        _mm512_loadu_si512(blk.ql.as_ptr() as *const _),
+        _mm512_loadu_si512(blk.ql.as_ptr().add(64) as *const _),
+    );
+    let qh = _mm512_loadu_si512(blk.qh.as_ptr() as *const _);
+    let low = _mm512_set1_epi8(0x0F);
+    let high_nibble: __mmask16 = 0xF0F0; // lanes l with l % 8 >= 4
+                                         // Lane l's shift: 2 * ((l % 8) / 2).
+    let shift = _mm512_set_epi32(6, 6, 4, 4, 2, 2, 0, 0, 6, 6, 4, 4, 2, 2, 0, 0);
+    for z in 0..4 {
+        let v = _mm512_permutex2var_epi32(
+            l0,
+            _mm512_loadu_si512(PACKED_K6.0[z].as_ptr() as *const _),
+            l1,
+        );
+        let lo = _mm512_and_si512(v, low);
+        let hi = _mm512_and_si512(_mm512_srli_epi32(v, 4), low);
+        let nib = _mm512_mask_blend_epi32(high_nibble, lo, hi);
+        let h =
+            _mm512_permutexvar_epi32(_mm512_loadu_si512(PACKED_K6.1[z].as_ptr() as *const _), qh);
+        let h = _mm512_and_si512(_mm512_srlv_epi32(h, shift), _mm512_set1_epi8(3));
+        _mm512_store_si512(
+            out.as_mut_ptr().add(z * 64) as *mut _,
+            _mm512_or_si512(nib, _mm512_slli_epi32(h, 4)),
+        );
+    }
 }
 
 // Each output group's dwords from the four natural groups: two two-source permutes and a blend.
@@ -491,75 +617,32 @@ unsafe fn to_lanes(natural: &[u8; QK_K], src: &[[u32; 16]; 4], out: &mut [u8; QK
     }
 }
 
-// ggml's 6-bit scale and min of sub-block j of a Q4_K or Q5_K superblock.
-fn scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
-    if j < 4 {
-        (scales[j] & 63, scales[j + 4] & 63)
-    } else {
-        (
-            (scales[j + 4] & 0x0F) | ((scales[j - 4] >> 6) << 4),
-            (scales[j + 4] >> 4) | ((scales[j] >> 6) << 4),
+// ggml's 6-bit scales and mins of the eight sub-blocks of a Q4_K or Q5_K superblock.
+fn scales_mins_k4(scales: &[u8; 12]) -> ([u8; 16], [u8; 16]) {
+    let (mut sc, mut mn) = ([0u8; 16], [0u8; 16]);
+    for j in 0..4 {
+        sc[j] = scales[j] & 63;
+        mn[j] = scales[j + 4] & 63;
+        sc[j + 4] = (scales[j + 8] & 0x0F) | ((scales[j] >> 6) << 4);
+        mn[j + 4] = (scales[j + 8] >> 4) | ((scales[j + 4] >> 6) << 4);
+    }
+    (sc, mn)
+}
+
+// Lane l takes sub-block l / 2's scale and min.
+#[target_feature(enable = "avx512f")]
+unsafe fn factors_k4(scales: &[u8; 12], d: f32, dmin: f32, u: &mut Unpacked) {
+    let (sc, mn) = scales_mins_k4(scales);
+    let pair = _mm512_set_epi32(7, 7, 6, 6, 5, 5, 4, 4, 3, 3, 2, 2, 1, 1, 0, 0);
+    let lanes = |v: &[u8; 16], f: f32| {
+        let v = _mm512_cvtepu8_epi32(_mm_loadu_si128(v.as_ptr() as *const _));
+        _mm512_mul_ps(
+            _mm512_cvtepi32_ps(_mm512_permutexvar_epi32(pair, v)),
+            _mm512_set1_ps(f),
         )
-    }
-}
-
-fn factors_k4(scales: &[u8; 12], d: f32, dmin: f32, u: &mut Unpacked) {
-    for j in 0..8 {
-        let (s, m) = scale_min_k4(j, scales);
-        let (s, m) = (d * s as f32, dmin * m as f32);
-        u.sc[2 * j] = s;
-        u.sc[2 * j + 1] = s;
-        u.mn[2 * j] = m;
-        u.mn[2 * j + 1] = m;
-    }
-}
-
-// Q4_K and Q5_K's values in order: chunk c of 32 bytes holds values 64c.. in its low nibbles and 64c + 32.. in its high
-// ones; Q5_K's fifth bit of value j of the chunk's low half is bit 2c of qh[j], of its high half bit 2c + 1.
-#[target_feature(enable = "avx512f,avx2")]
-unsafe fn natural_k4(qs: &[u8; QK_K / 2], qh: Option<&[u8; QK_K / 8]>, out: &mut [u8; QK_K]) {
-    let low = _mm256_set1_epi8(0x0F);
-    let one = _mm256_set1_epi8(1);
-    for c in 0..4 {
-        let b = _mm256_loadu_si256(qs.as_ptr().add(c * 32) as *const _);
-        let mut lo = _mm256_and_si256(b, low);
-        let mut hi = _mm256_and_si256(_mm256_srli_epi16(b, 4), low);
-        if let Some(qh) = qh {
-            let qh = _mm256_loadu_si256(qh.as_ptr() as *const _);
-            let bit = |s: i32| _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(s)), one);
-            lo = _mm256_or_si256(lo, _mm256_slli_epi16(bit(2 * c as i32), 4));
-            hi = _mm256_or_si256(hi, _mm256_slli_epi16(bit(2 * c as i32 + 1), 4));
-        }
-        _mm256_store_si256(out.as_mut_ptr().add(c * 64) as *mut _, lo);
-        _mm256_store_si256(out.as_mut_ptr().add(c * 64 + 32) as *mut _, hi);
-    }
-}
-
-// Q6_K's values in order: in each half of 128, ql's 64 bytes hold values 0..64 in their low nibbles and 64..128 in
-// their high ones, qh's 32 bytes two bits a value (bits 0-1 for values 0..32, 2-3 for 32..64, and so on).
-#[target_feature(enable = "avx512f,avx2")]
-unsafe fn natural_q6k(blk: &BlockQ6K, out: &mut [u8; QK_K]) {
-    let low = _mm256_set1_epi8(0x0F);
-    let three = _mm256_set1_epi8(3);
-    for h in 0..2 {
-        let qh = _mm256_loadu_si256(blk.qh.as_ptr().add(h * 32) as *const _);
-        let bits = |s: i32| {
-            _mm256_slli_epi16(
-                _mm256_and_si256(_mm256_srl_epi16(qh, _mm_cvtsi32_si128(s)), three),
-                4,
-            )
-        };
-        for half in 0..2 {
-            let ql = _mm256_loadu_si256(blk.ql.as_ptr().add(h * 64 + half * 32) as *const _);
-            let lo = _mm256_or_si256(_mm256_and_si256(ql, low), bits(2 * half as i32));
-            let hi = _mm256_or_si256(
-                _mm256_and_si256(_mm256_srli_epi16(ql, 4), low),
-                bits(4 + 2 * half as i32),
-            );
-            _mm256_store_si256(out.as_mut_ptr().add(h * 128 + half * 32) as *mut _, lo);
-            _mm256_store_si256(out.as_mut_ptr().add(h * 128 + 64 + half * 32) as *mut _, hi);
-        }
-    }
+    };
+    _mm512_store_ps(u.sc.as_mut_ptr(), lanes(&sc, d));
+    _mm512_store_ps(u.mn.as_mut_ptr(), lanes(&mn, dmin));
 }
 
 #[cfg(test)]

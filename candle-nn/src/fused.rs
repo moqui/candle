@@ -140,13 +140,49 @@ impl candle::CustomOp3 for CausalConv1d {
             }
         };
         let mut out = vec![0f32; t * c + hist * c];
-        let token = |ti: usize, o: &mut [f32]| {
-            for (ch, o) in o.iter_mut().enumerate() {
+        // A decode step's one token: each channel's taps as stored, with no transposition for one use.
+        if t == 1 {
+            for (ch, o) in out[..c].iter_mut().enumerate() {
                 let mut acc = 0f32;
                 for kk in 0..k {
-                    acc += w[ch * k + kk] * row(ti + hist - (k - 1 - kk) * dilation, ch);
+                    acc += w[ch * k + kk] * row(hist - (k - 1 - kk) * dilation, ch);
                 }
                 *o = if act { silu(acc) } else { acc };
+            }
+            for i in 0..hist {
+                for ch in 0..c {
+                    out[c + i * c + ch] = row(1 + i, ch);
+                }
+            }
+            let n = out.len();
+            return Ok((CpuStorage::F32(out), Shape::from(n)));
+        }
+        // The taps by tap, so each is a run over the channels.
+        let mut wt = vec![0f32; k * c];
+        for (ch, taps) in w.chunks_exact(k).enumerate() {
+            for (kk, &v) in taps.iter().enumerate() {
+                wt[kk * c + ch] = v;
+            }
+        }
+        let input = |i: usize| {
+            if i < hist {
+                &state[i * c..(i + 1) * c]
+            } else {
+                &x[(i - hist) * c..(i - hist + 1) * c]
+            }
+        };
+        let token = |ti: usize, o: &mut [f32]| {
+            o.fill(0.0);
+            for kk in 0..k {
+                let src = input(ti + hist - (k - 1 - kk) * dilation);
+                for ((o, w), v) in o.iter_mut().zip(&wt[kk * c..(kk + 1) * c]).zip(src) {
+                    *o += w * v;
+                }
+            }
+            if act {
+                for o in o.iter_mut() {
+                    *o = silu(*o);
+                }
             }
         };
         // A prompt's tokens on the pool; a decode step's one on the calling thread.
@@ -779,37 +815,45 @@ impl candle::CustomOp2 for QkNormRope {
         let t = self.t;
         let mut out = vec![0f32; t * (heads + kv_heads) * d];
         let half = rot / 2;
-        let one = |x: &[f32], w: &[f32], pos: usize, dst: &mut [f32]| {
-            let inv_rms = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / d as f32 + self.eps).sqrt();
-            let y: Vec<f32> = x.iter().zip(w).map(|(x, w)| x * inv_rms * w).collect();
-            dst.copy_from_slice(&y);
-            for i in 0..half {
-                let angle = pos as f32 * inv[i];
-                let (s, c) = angle.sin_cos();
-                dst[i] = y[i] * c - y[i + half] * s;
-                dst[i + half] = y[i] * s + y[i + half] * c;
+        let eps = self.eps;
+        // A head normalized and its first `rot` dims rotated by the token's angles.
+        let one = |x: &[f32], w: &[f32], cs: &[(f32, f32)], dst: &mut [f32]| {
+            let inv_rms = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
+            for ((o, x), w) in dst.iter_mut().zip(x).zip(w) {
+                *o = x * inv_rms * w;
+            }
+            for (i, &(c, s)) in cs.iter().enumerate() {
+                let (a, b) = (dst[i], dst[i + half]);
+                dst[i] = a * c - b * s;
+                dst[i + half] = a * s + b * c;
+            }
+        };
+        let token = |ti: usize, qo: &mut [f32], ko: &mut [f32], cs: &mut Vec<(f32, f32)>| {
+            let pos = (self.pos0 + ti) as f32;
+            cs.clear();
+            cs.extend(inv.iter().take(half).map(|f| {
+                let (s, c) = (pos * f).sin_cos();
+                (c, s)
+            }));
+            for (h, dst) in qo.chunks_exact_mut(d).enumerate() {
+                let at = (ti * heads + h) * 2 * d;
+                one(&qg[at..at + d], &qn, cs, dst);
+            }
+            for (h, dst) in ko.chunks_exact_mut(d).enumerate() {
+                let at = (ti * kv_heads + h) * d;
+                one(&k[at..at + d], &kn, cs, dst);
             }
         };
         let (qo, ko) = out.split_at_mut(t * heads * d);
-        for ti in 0..t {
-            for h in 0..heads {
-                let x = &qg[(ti * heads + h) * 2 * d..(ti * heads + h) * 2 * d + d];
-                one(
-                    x,
-                    &qn,
-                    self.pos0 + ti,
-                    &mut qo[(ti * heads + h) * d..(ti * heads + h + 1) * d],
-                );
-            }
-            for h in 0..kv_heads {
-                let x = &k[(ti * kv_heads + h) * d..(ti * kv_heads + h + 1) * d];
-                one(
-                    x,
-                    &kn,
-                    self.pos0 + ti,
-                    &mut ko[(ti * kv_heads + h) * d..(ti * kv_heads + h + 1) * d],
-                );
-            }
+        // A prompt's tokens on the pool; a decode step's one on the calling thread.
+        use rayon::prelude::*;
+        if t > 1 {
+            qo.par_chunks_mut(heads * d)
+                .zip(ko.par_chunks_mut(kv_heads * d))
+                .enumerate()
+                .for_each_init(Vec::new, |cs, (ti, (q, k))| token(ti, q, k, cs));
+        } else {
+            token(0, qo, ko, &mut Vec::new());
         }
         let n = out.len();
         Ok((CpuStorage::F32(out), Shape::from(n)))
@@ -1011,7 +1055,86 @@ impl candle::InplaceOp3 for KvWrite {
     }
 }
 
+/// What a CPU attention task reads (see [`attention_gated`]).
+struct Attend<'a> {
+    q: &'a [f32],
+    cache: &'a [f32],
+    qg: &'a [f32],
+    heads: usize,
+    hk: usize,
+    d: usize,
+    cap: usize,
+    pos0: usize,
+    scale: f32,
+}
+
+impl Attend<'_> {
+    /// Token `ti`'s query heads that read key-value head `kvh`, into `o` (those heads' outputs, in order); with AVX2
+    /// where the CPU has it (builds for generic x86-64 have SSE only).
+    fn dispatch(&self, ti: usize, kvh: usize, o: &mut [f32], scores: &mut Vec<f32>) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the CPU has the features the function is compiled for.
+            unsafe { self.run_avx2(ti, kvh, o, scores) };
+            return;
+        }
+        self.run(ti, kvh, o, scores)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn run_avx2(&self, ti: usize, kvh: usize, o: &mut [f32], scores: &mut Vec<f32>) {
+        self.run(ti, kvh, o, scores)
+    }
+
+    #[inline(always)]
+    fn run(&self, ti: usize, kvh: usize, o: &mut [f32], scores: &mut Vec<f32>) {
+        let (d, cap, hk) = (self.d, self.cap, self.hk);
+        let group = self.heads / hk;
+        let len = self.pos0 + ti + 1;
+        let h0 = ti * self.heads + kvh * group;
+        // The scores a row per head, then each head's softmax denominator.
+        scores.clear();
+        scores.resize(group * len + group, 0.0);
+        let (scores, sums) = scores.split_at_mut(group * len);
+        for j in 0..len {
+            let kr = &self.cache[(kvh * cap + j) * d..(kvh * cap + j + 1) * d];
+            for g in 0..group {
+                let qr = &self.q[(h0 + g) * d..(h0 + g + 1) * d];
+                scores[g * len + j] = dot(qr, kr) * self.scale;
+            }
+        }
+        for (sc, sum) in scores.chunks_exact_mut(len).zip(sums.iter_mut()) {
+            let m = sc.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+            let mut l = 0f32;
+            for s in sc.iter_mut() {
+                *s = (*s - m).exp();
+                l += *s;
+            }
+            *sum = l;
+        }
+        o.fill(0.0);
+        for j in 0..len {
+            let vr = &self.cache[((hk + kvh) * cap + j) * d..((hk + kvh) * cap + j + 1) * d];
+            for (g, og) in o.chunks_exact_mut(d).enumerate() {
+                let p = scores[g * len + j];
+                for (o, v) in og.iter_mut().zip(vr) {
+                    *o += p * v;
+                }
+            }
+        }
+        for (g, og) in o.chunks_exact_mut(d).enumerate() {
+            let at = h0 + g;
+            let gate = &self.qg[at * 2 * d + d..(at + 1) * 2 * d];
+            for (o, gt) in og.iter_mut().zip(gate) {
+                *o = *o / sums[g] * sigmoid(*gt);
+            }
+        }
+    }
+}
+
 /// A dot product in eight running sums, which the compiler keeps in a vector register.
+#[inline(always)]
 fn dot(a: &[f32], b: &[f32]) -> f32 {
     let mut acc = [0f32; 8];
     let ((ac, ar), (bc, br)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
@@ -1102,39 +1225,34 @@ impl candle::CustomOp3 for AttentionGated {
             pos0,
             scale,
         } = *self;
-        let group = heads / hk;
         let mut out = vec![0f32; t * heads * d];
-        // Each (token, head) a task of the pool.
+        let run = Attend {
+            q,
+            cache,
+            qg,
+            heads,
+            hk,
+            d,
+            cap,
+            pos0,
+            scale,
+        };
+        // Each (token, key-value head) a task of the pool: the group of query heads that read that head, so each key
+        // and value row is loaded once for all of them.
+        let group = heads / hk;
         use rayon::prelude::*;
-        out.par_chunks_mut(d)
-            .enumerate()
-            .for_each_init(Vec::new, |scores, (at, o)| {
-                let (ti, h) = (at / heads, at % heads);
-                let len = pos0 + ti + 1;
-                let kvh = h / group;
-                let qr = &q[at * d..(at + 1) * d];
-                scores.clear();
-                for j in 0..len {
-                    let kr = &cache[(kvh * cap + j) * d..(kvh * cap + j + 1) * d];
-                    scores.push(dot(qr, kr) * scale);
-                }
-                let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
-                let mut l = 0f32;
-                for s in scores.iter_mut() {
-                    *s = (*s - m).exp();
-                    l += *s;
-                }
-                for (j, p) in scores.iter().enumerate() {
-                    let vr = &cache[((hk + kvh) * cap + j) * d..((hk + kvh) * cap + j + 1) * d];
-                    for (o, v) in o.iter_mut().zip(vr) {
-                        *o += p * v;
-                    }
-                }
-                let gate = &qg[at * 2 * d + d..(at + 1) * 2 * d];
-                for (o, g) in o.iter_mut().zip(gate) {
-                    *o = *o / l * sigmoid(*g);
-                }
-            });
+        if t > 1 {
+            out.par_chunks_mut(group * d)
+                .enumerate()
+                .for_each_init(Vec::new, |scores, (at, o)| {
+                    run.dispatch(at / hk, at % hk, o, scores)
+                });
+        } else {
+            let mut scores = Vec::new();
+            for (kvh, o) in out.chunks_mut(group * d).enumerate() {
+                run.dispatch(0, kvh, o, &mut scores);
+            }
+        }
         Ok((CpuStorage::F32(out), Shape::from((t, heads * d))))
     }
 
