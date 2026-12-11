@@ -42,9 +42,9 @@ pub(crate) enum PackedX86 {
 
 pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> bool {
     use super::GgmlDType as D;
-    let Some(lv) = level() else {
+    if level().is_none() {
         return false;
-    };
+    }
     if k == 0 || !n.is_multiple_of(TILE_N) || !k.is_multiple_of(QK_K) {
         return false;
     }
@@ -53,8 +53,10 @@ pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> b
         // Keep Q6K GEMV on compact weights; expanded tiles cost bandwidth
         // without reuse across multiple activation rows.
         D::Q6K => m > 1,
-        // pure avx2 maddubs overflows on the +128 u8 range; q8_0 needs real dpbusd
-        D::Q8_0 => lv != X86Level::Avx2,
+        // Not Q8_0: this path quantizes the activations to Q8_K (one scale per 256 values) where ggml's Q8_0 dot
+        // product takes them at Q8_0 (one per 32), and activations with outliers then lose precision (Qwen4's
+        // hyper-connection projections were off by 1-3%). (Pure AVX2's maddubs also overflows on the +128 u8 range.)
+        D::Q8_0 => false,
         _ => false,
     }
 }
