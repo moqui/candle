@@ -18,6 +18,10 @@
 
 use candle::{CpuStorage, DType, Layout, Result, Shape, Tensor};
 
+/// Threads a value column in the CUDA rule: `G` in `gated_delta.cu`'s `GDN_KERNELS`, which must match.
+#[cfg(feature = "cuda")]
+const GDN_THREADS_A_COLUMN: u32 = 8;
+
 /// The sizes and constants of a layer.
 #[derive(Debug, Clone, Copy)]
 pub struct GatedDeltaNetConfig {
@@ -520,9 +524,17 @@ impl candle::CustomOp3 for GatedDeltaNet {
             scale,
             gate_silu,
         } = self.cfg;
-        let kernel = match d {
-            64 => "gated_delta_net_f32_d64",
-            128 => "gated_delta_net_f32_d128",
+        let (rule, finish, single) = match d {
+            64 => (
+                "gdn_rule_f32_d64",
+                "gdn_finish_f32_d64",
+                "gated_delta_net_f32_d64",
+            ),
+            128 => (
+                "gdn_rule_f32_d128",
+                "gdn_finish_f32_d128",
+                "gated_delta_net_f32_d128",
+            ),
             _ => candle::bail!("gated_delta_net: no CUDA kernel for heads of {d}"),
         };
         let dev = s1.device.clone();
@@ -559,37 +571,90 @@ impl candle::CustomOp3 for GatedDeltaNet {
         let dst = unsafe { dev.alloc::<f32>(n)? };
         let out = dst.slice(0..t * hv * d);
         let state_out = dst.slice(t * hv * d..n);
-        let func = dev.get_or_load_func(kernel, &kernels::GATED_DELTA)?;
-        let cfg = LaunchConfig {
-            grid_dim: (hv as u32, 1, 1),
-            block_dim: (d as u32, 1, 1),
-            shared_mem_bytes: 0,
-        };
         let (qkv_stride, ba_stride, z_stride) =
             (((2 * hk + hv) * d) as i32, (2 * hv) as i32, (hv * d) as i32);
+        let (t_i, hk_i, hv_i, silu_i) = (t as i32, hk as i32, hv as i32, gate_silu as i32);
+        if t == 1 {
+            // A decode step: the one-launch kernel, a block per value head, a thread per value dim.
+            let func = dev.get_or_load_func(single, &kernels::GATED_DELTA)?;
+            let cfg = LaunchConfig {
+                grid_dim: (hv as u32, 1, 1),
+                block_dim: (d as u32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut builder = func.builder();
+            builder.arg(&qkv);
+            builder.arg(&qkv_stride);
+            builder.arg(&ba);
+            builder.arg(&ba_stride);
+            builder.arg(&z);
+            builder.arg(&z_stride);
+            builder.arg(&dt_bias);
+            builder.arg(&a);
+            builder.arg(&norm);
+            builder.arg(&state);
+            builder.arg(&out);
+            builder.arg(&state_out);
+            builder.arg(&t_i);
+            builder.arg(&hk_i);
+            builder.arg(&hv_i);
+            builder.arg(&eps);
+            builder.arg(&scale);
+            builder.arg(&silu_i);
+            // SAFETY: ffi; the pointers and sizes above are checked against the shapes in `gated_delta_net`.
+            unsafe { builder.launch(cfg) }.w()?;
+            drop(builder);
+            return Ok((
+                candle::CudaStorage::wrap_cuda_slice(dst, dev),
+                Shape::from(n),
+            ));
+        }
+        // The rule: a block per 32 value columns of a head, GDN_THREADS_A_COLUMN threads a column (the kernels' G); the
+        // output before its norm and gate.
+        let func = dev.get_or_load_func(rule, &kernels::GATED_DELTA)?;
+        let cfg = LaunchConfig {
+            grid_dim: ((hv * d / 32) as u32, 1, 1),
+            block_dim: (32 * GDN_THREADS_A_COLUMN, 1, 1),
+            shared_mem_bytes: 0,
+        };
         let mut builder = func.builder();
         builder.arg(&qkv);
         builder.arg(&qkv_stride);
         builder.arg(&ba);
         builder.arg(&ba_stride);
-        builder.arg(&z);
-        builder.arg(&z_stride);
         builder.arg(&dt_bias);
         builder.arg(&a);
-        builder.arg(&norm);
         builder.arg(&state);
         builder.arg(&out);
         builder.arg(&state_out);
-        let (t_i, hk_i, hv_i, silu_i) = (t as i32, hk as i32, hv as i32, gate_silu as i32);
         builder.arg(&t_i);
         builder.arg(&hk_i);
         builder.arg(&hv_i);
         builder.arg(&eps);
         builder.arg(&scale);
-        builder.arg(&silu_i);
         // SAFETY: ffi; the pointers and sizes above are checked against the shapes in `gated_delta_net`.
         unsafe { builder.launch(cfg) }.w()?;
         drop(builder);
+        // Then each token's head normalized and gated in place: a warp a (token, head), 8 a block.
+        if t > 0 {
+            let func = dev.get_or_load_func(finish, &kernels::GATED_DELTA)?;
+            let cfg = LaunchConfig {
+                grid_dim: ((t * hv).div_ceil(8) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            let mut builder = func.builder();
+            builder.arg(&out);
+            builder.arg(&z);
+            builder.arg(&z_stride);
+            builder.arg(&norm);
+            builder.arg(&t_i);
+            builder.arg(&hv_i);
+            builder.arg(&eps);
+            builder.arg(&silu_i);
+            // SAFETY: ffi; as above, `out` holds the rule's (T, Hv, D) output.
+            unsafe { builder.launch(cfg) }.w()?;
+        }
         Ok((
             candle::CudaStorage::wrap_cuda_slice(dst, dev),
             Shape::from(n),

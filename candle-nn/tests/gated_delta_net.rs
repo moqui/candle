@@ -174,14 +174,29 @@ fn gated_delta_net_cpu() -> Result<()> {
 #[cfg(feature = "cuda")]
 #[test]
 fn gated_delta_net_cuda() -> Result<()> {
-    run::<64, 5>(&Device::new_cuda(0)?)
+    // Qwen4's heads of 128 and heads of 64; a run of several staged chunks of tokens and part of one.
+    let dev = Device::new_cuda(0)?;
+    run::<64, 5>(&dev)?;
+    run::<128, 5>(&dev)?;
+    run::<128, 70>(&dev)
 }
 
 /// The CPU rule's time at Qwen4's shape for `GDN_T` tokens (512): `cargo test --release -p candle-nn --test gated_delta_net -- --ignored --nocapture`.
 #[test]
 #[ignore = "a timing"]
 fn gated_delta_net_cpu_time() -> Result<()> {
-    let dev = &Device::Cpu;
+    time(&Device::Cpu)
+}
+
+/// The CUDA rule's time, as [`gated_delta_net_cpu_time`].
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "a timing"]
+fn gated_delta_net_cuda_time() -> Result<()> {
+    time(&Device::new_cuda(0)?)
+}
+
+fn time(dev: &Device) -> Result<()> {
     let t = std::env::var("GDN_T")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -205,13 +220,16 @@ fn gated_delta_net_cpu_time() -> Result<()> {
         gate_silu: false,
     };
     gated_delta_net(&qkv, &ba, &z, &dt, &a, &norm, &state, cfg)?;
+    dev.synchronize()?;
+    let runs = if dev.is_cpu() { 5 } else { 50 };
     let started = std::time::Instant::now();
-    for _ in 0..5 {
+    for _ in 0..runs {
         gated_delta_net(&qkv, &ba, &z, &dt, &a, &norm, &state, cfg)?;
     }
+    dev.synchronize()?;
     println!(
-        "gated_delta_net, {t} tokens: {:.2} ms",
-        started.elapsed().as_secs_f64() * 1e3 / 5.0
+        "gated_delta_net on {dev:?}, {t} tokens: {:.3} ms",
+        started.elapsed().as_secs_f64() * 1e3 / runs as f64
     );
     Ok(())
 }
