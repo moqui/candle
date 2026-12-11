@@ -260,12 +260,15 @@ pub(crate) fn try_matmul_f32(
             return Ok(false);
         }
         let dtype = storage.dtype();
-        let lhs_q = super::repack_x86::quantize_lhs(lhs, m, k);
-        if m >= 32 && dtype == super::GgmlDType::Q4K && super::repack_x86::amx_available() {
+        let lhs_q = super::repack_x86::quantize_lhs(dtype, lhs, m, k);
+        if let (true, super::repack_x86::LhsQ::K(lhs_k)) = (
+            m >= 32 && dtype == super::GgmlDType::Q4K && super::repack_x86::amx_available(),
+            &lhs_q,
+        ) {
             let tiles = packed
                 .x86_amx
                 .get_or_init(|| super::repack_x86::pack_q4k_amx(storage, n, k));
-            super::repack_x86::matmul_amx_q4k(tiles, &lhs_q, m, k, n, dst);
+            super::repack_x86::matmul_amx_q4k(tiles, lhs_k, m, k, n, dst);
             return Ok(true);
         }
         let tiles = packed

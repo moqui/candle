@@ -42,9 +42,9 @@ pub(crate) enum PackedX86 {
 
 pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> bool {
     use super::GgmlDType as D;
-    if level().is_none() {
+    let Some(lv) = level() else {
         return false;
-    }
+    };
     if k == 0 || !n.is_multiple_of(TILE_N) || !k.is_multiple_of(QK_K) {
         return false;
     }
@@ -53,10 +53,10 @@ pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> b
         // Keep Q6K GEMV on compact weights; expanded tiles cost bandwidth
         // without reuse across multiple activation rows.
         D::Q6K => m > 1,
-        // Not Q8_0: this path quantizes the activations to Q8_K (one scale per 256 values) where ggml's Q8_0 dot
-        // product takes them at Q8_0 (one per 32), and activations with outliers then lose precision (Qwen4's
-        // hyper-connection projections were off by 1-3%). (Pure AVX2's maddubs also overflows on the +128 u8 range.)
-        D::Q8_0 => false,
+        // Q8_0's activations are quantized at Q8_0 (a scale per 32 values, as ggml's dot product takes them; at Q8_K's
+        // one per 256, activations with outliers lost precision: Qwen4's hyper-connection projections were 1-3% off).
+        // Only the 512-bit kernel applies those scales so far. (Pure AVX2's maddubs also overflows on the +128 range.)
+        D::Q8_0 => lv == X86Level::Avx512Vnni,
         _ => false,
     }
 }
@@ -317,6 +317,117 @@ mod kernels {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+mod kernels_q8_0 {
+    use super::*;
+    use core::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn bcast4(act: &[i8], off: usize) -> __m512i {
+        _mm512_set1_epi32(std::ptr::read_unaligned(act.as_ptr().add(off) as *const i32))
+    }
+
+    // q8_0 (+128 offset weights) against Q8_0 activations: two 32-value blocks per call, each block's integer sum
+    // corrected by 128 times its activation sum and scaled by the weights' and the activations' own block scales.
+    #[target_feature(enable = "avx512f,avx512vnni,avx512bw")]
+    pub(crate) unsafe fn tile2(
+        t0: &TileQ8_0,
+        t1: &TileQ8_0,
+        acts: &[(&BlockQ8_0, &BlockQ8_0, i32, i32)],
+        acc: &mut [[__m512; 1]],
+    ) {
+        let mut isum_a = [_mm512_setzero_si512(); kernels::MAX_MT];
+        let mut isum_b = [_mm512_setzero_si512(); kernels::MAX_MT];
+        for g4 in 0..8 {
+            let wa = _mm512_loadu_si512(t0.qs.as_ptr().add(g4 * TILE_N * 4) as *const _);
+            let wb = _mm512_loadu_si512(t1.qs.as_ptr().add(g4 * TILE_N * 4) as *const _);
+            for (m, (a0, a1, _, _)) in acts.iter().enumerate() {
+                isum_a[m] = _mm512_dpbusd_epi32(isum_a[m], wa, bcast4(&a0.qs, g4 * 4));
+                isum_b[m] = _mm512_dpbusd_epi32(isum_b[m], wb, bcast4(&a1.qs, g4 * 4));
+            }
+        }
+        let dw0 = _mm512_cvtph_ps(_mm256_loadu_si256(t0.d.as_ptr() as *const _));
+        let dw1 = _mm512_cvtph_ps(_mm256_loadu_si256(t1.d.as_ptr() as *const _));
+        for (m, (a0, a1, s0, s1)) in acts.iter().enumerate() {
+            let f0 = _mm512_sub_ps(
+                _mm512_cvtepi32_ps(isum_a[m]),
+                _mm512_set1_ps(128.0 * *s0 as f32),
+            );
+            let f1 = _mm512_sub_ps(
+                _mm512_cvtepi32_ps(isum_b[m]),
+                _mm512_set1_ps(128.0 * *s1 as f32),
+            );
+            acc[m][0] = _mm512_fmadd_ps(
+                f0,
+                _mm512_mul_ps(dw0, _mm512_set1_ps(a0.d.to_f32())),
+                acc[m][0],
+            );
+            acc[m][0] = _mm512_fmadd_ps(
+                f1,
+                _mm512_mul_ps(dw1, _mm512_set1_ps(a1.d.to_f32())),
+                acc[m][0],
+            );
+        }
+    }
+}
+
+// One 16-column tile of q8_0 weights against up to MAX_MT rows of Q8_0 activations.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f,avx512vnni,avx512bw")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn matmul_unit_512_q8_0(
+    tiles: &[TileQ8_0],
+    blocks: &[BlockQ8_0],
+    sums: &[i32],
+    kb32: usize,
+    nt: usize,
+    m0: usize,
+    mt: usize,
+    dst_ptr: *mut f32,
+    n: usize,
+) {
+    use core::arch::x86_64::*;
+    let mut acc = [[_mm512_setzero_ps(); 1]; kernels::MAX_MT];
+    let zero = &blocks[0];
+    let mut acts = [(zero, zero, 0i32, 0i32); kernels::MAX_MT];
+    for b in (0..kb32).step_by(2) {
+        for (i, a) in acts.iter_mut().enumerate().take(mt) {
+            let r = (m0 + i) * kb32 + b;
+            *a = (&blocks[r], &blocks[r + 1], sums[r], sums[r + 1]);
+        }
+        kernels_q8_0::tile2(
+            &tiles[nt * kb32 + b],
+            &tiles[nt * kb32 + b + 1],
+            &acts[..mt],
+            &mut acc,
+        );
+    }
+    for (i, row) in acc[..mt].iter().enumerate() {
+        _mm512_storeu_ps(dst_ptr.add((m0 + i) * n + nt * TILE_N), row[0]);
+    }
+}
+
+// One unit of the 512-bit matmul, by the activations' kind.
+#[cfg(target_arch = "x86_64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn unit_512(
+    packed: &PackedX86,
+    lhs: &LhsQ,
+    k: usize,
+    nt: usize,
+    m0: usize,
+    mt: usize,
+    dst: *mut f32,
+    n: usize,
+) {
+    match (packed, lhs) {
+        (PackedX86::Q8_0(tiles), LhsQ::Q8_0 { blocks, sums }) => {
+            matmul_unit_512_q8_0(tiles, blocks, sums, k / QK8_0, nt, m0, mt, dst, n)
+        }
+        (_, lhs) => matmul_unit_512(packed, lhs.k(), k / QK_K, nt, m0, mt, dst, n),
+    }
+}
+
 // Full matmul over the packed tiles: lhs is m rows already quantized to BlockQ8K,
 // parallelized over (m-tiles x n-tiles) on the barrier pool by the caller's chunker.
 // Per-unit bodies live in #[target_feature] fns so intrinsics inline under portable
@@ -426,7 +537,7 @@ unsafe fn matmul_unit_256(
 
 pub(crate) fn matmul_tiles(
     packed: &PackedX86,
-    lhs_q: &[BlockQ8K],
+    lhs_q: &LhsQ,
     m: usize,
     k: usize,
     n: usize,
@@ -449,11 +560,11 @@ pub(crate) fn matmul_tiles(
                 let mt = (m - m0).min(mt_step);
                 unsafe {
                     if lv == X86Level::Avx512Vnni {
-                        matmul_unit_512(packed, lhs_q, kb, nt, m0, mt, dst_ptr, n);
+                        unit_512(packed, lhs_q, k, nt, m0, mt, dst_ptr, n);
                     } else {
                         matmul_unit_256(
                             packed,
-                            lhs_q,
+                            lhs_q.k(),
                             kb,
                             nt,
                             m0,
@@ -489,8 +600,60 @@ pub(crate) fn pack(
     }
 }
 
-// Quantize lhs rows to BlockQ8K, parallelizing only when there are multiple rows.
-pub(crate) fn quantize_lhs(lhs: &[f32], m: usize, k: usize) -> Vec<BlockQ8K> {
+/// Activations quantized for the packed kernels: K-quant weights take Q8_K rows; Q8_0 weights take Q8_0 rows (a scale
+/// per 32 values, as ggml's dot product does) with each block's sum, for the weights' +128 offset.
+pub(crate) enum LhsQ {
+    K(Vec<BlockQ8K>),
+    Q8_0 {
+        blocks: Vec<BlockQ8_0>,
+        sums: Vec<i32>,
+    },
+}
+
+impl LhsQ {
+    fn k(&self) -> &[BlockQ8K] {
+        match self {
+            LhsQ::K(q) => q,
+            LhsQ::Q8_0 { .. } => panic!("K-quant tiles with Q8_0 activations"),
+        }
+    }
+}
+
+// Quantize lhs rows for `dtype`'s packed kernels, parallelizing only when there are multiple rows.
+pub(crate) fn quantize_lhs(dtype: super::GgmlDType, lhs: &[f32], m: usize, k: usize) -> LhsQ {
+    if dtype != super::GgmlDType::Q8_0 {
+        return LhsQ::K(quantize_lhs_q8k(lhs, m, k));
+    }
+    let kb = k / QK8_0;
+    let mut blocks = vec![BlockQ8_0::zeros(); m * kb];
+    let mut sums = vec![0i32; m * kb];
+    let row = |r: usize, dst: &mut [BlockQ8_0], sum: &mut [i32]| {
+        BlockQ8_0::from_float(&lhs[r * k..(r + 1) * k], dst);
+        for (s, b) in sum.iter_mut().zip(dst.iter()) {
+            *s = b.qs.iter().map(|&q| q as i32).sum();
+        }
+    };
+    if m == 1 {
+        row(0, &mut blocks, &mut sums);
+    } else {
+        let (bp, sp) = (blocks.as_mut_ptr() as usize, sums.as_mut_ptr() as usize);
+        crate::utils::barrier_pool().execute_chunked(m, |range| {
+            for r in range {
+                // SAFETY: each row's blocks and sums are written by this row's task alone.
+                let (dst, sum) = unsafe {
+                    (
+                        std::slice::from_raw_parts_mut((bp as *mut BlockQ8_0).add(r * kb), kb),
+                        std::slice::from_raw_parts_mut((sp as *mut i32).add(r * kb), kb),
+                    )
+                };
+                row(r, dst, sum);
+            }
+        });
+    }
+    LhsQ::Q8_0 { blocks, sums }
+}
+
+fn quantize_lhs_q8k(lhs: &[f32], m: usize, k: usize) -> Vec<BlockQ8K> {
     let kb = k / QK_K;
     let mut out = vec![BlockQ8K::zeros(); m * kb];
     if m == 1 {
@@ -514,14 +677,13 @@ pub(crate) fn quantize_lhs(lhs: &[f32], m: usize, k: usize) -> Vec<BlockQ8K> {
 // per-unit body reuses matmul_unit_512 so intrinsics inline in portable builds.
 pub(crate) fn gemv_fused(
     parts: &[(&PackedX86, usize)],
-    lhs_q: &[BlockQ8K],
+    lhs_q: &LhsQ,
     m: usize,
     k: usize,
     dsts: &mut [Vec<f32>],
 ) {
     #[cfg(target_arch = "x86_64")]
     {
-        let kb = k / QK_K;
         let mt_step = kernels::MAX_MT;
         let m_units = m.div_ceil(mt_step);
         // (n, dst ptr, unit offset)
@@ -544,10 +706,10 @@ pub(crate) fn gemv_fused(
                 let m0 = (local % m_units) * mt_step;
                 let mt = (m - m0).min(mt_step);
                 unsafe {
-                    matmul_unit_512(
+                    unit_512(
                         parts_ref[pi].0,
                         lhs_q,
-                        kb,
+                        k,
                         nt,
                         m0,
                         mt,

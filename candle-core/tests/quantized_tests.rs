@@ -1919,3 +1919,41 @@ fn moe_swiglu_cpu() -> Result<()> {
     assert!(diff < 1e-3, "{diff}");
     Ok(())
 }
+
+/// A Q8_0 matmul through the packed x86 kernels (where the CPU has them) gives what the Q8_0 dot products give: the
+/// activations quantized a scale per 32 values, so a row with outliers keeps its precision.
+#[test]
+fn q8_0_packed_matmul_matches_the_dot_products() -> Result<()> {
+    let dev = &Device::Cpu;
+    let (m, k, n) = (5, 512, 64);
+    let w = Tensor::randn(0f32, 1.0, (n, k), dev)?;
+    let mut lhs = Tensor::randn(0f32, 1.0, (m, k), dev)?.to_vec2::<f32>()?;
+    for (i, row) in lhs.iter_mut().enumerate() {
+        row[i * 37 % k] *= 60.0; // an outlier per row
+    }
+    let lhs_flat: Vec<f32> = lhs.concat();
+    let q = quantized::QTensor::quantize(&w, GgmlDType::Q8_0)?;
+    let got = quantized::QMatMul::from_qtensor(q)?
+        .forward(&Tensor::from_vec(lhs_flat.clone(), (m, k), dev)?)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    // The reference: each row's activations quantized to Q8_0 and dotted with each weight row by vec_dot.
+    let wq = {
+        let mut b = vec![k_quants::BlockQ8_0::zeros(); n * k / 32];
+        k_quants::BlockQ8_0::from_float(&w.flatten_all()?.to_vec1::<f32>()?, &mut b);
+        b
+    };
+    for r in 0..m {
+        let mut xq = vec![k_quants::BlockQ8_0::zeros(); k / 32];
+        k_quants::BlockQ8_0::from_float(&lhs_flat[r * k..(r + 1) * k], &mut xq);
+        for c in 0..n {
+            let want = k_quants::BlockQ8_0::vec_dot(k, &wq[c * k / 32..(c + 1) * k / 32], &xq);
+            let g = got[r * n + c];
+            assert!(
+                (g - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "row {r} col {c}: {g} vs {want}"
+            );
+        }
+    }
+    Ok(())
+}

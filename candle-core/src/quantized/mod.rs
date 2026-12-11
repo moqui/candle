@@ -525,10 +525,17 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
             crate::bail!("indexed matmul: expert {e} of {n_experts}")
         }
         // Each input row quantized once, for all the experts that read it.
+        // A decode step's few rows are quantized here: waking the pool for them costs more than the work.
         let mut xq = vec![T::VecDotType::zeros(); batch * x_rows * kxb];
-        xq.par_chunks_mut(kxb)
-            .zip(lhs.par_chunks(k))
-            .for_each(|(q, x)| T::VecDotType::from_float(x, q));
+        if batch * x_rows <= 16 {
+            for (q, x) in xq.chunks_mut(kxb).zip(lhs.chunks(k)) {
+                T::VecDotType::from_float(x, q);
+            }
+        } else {
+            xq.par_chunks_mut(kxb)
+                .zip(lhs.par_chunks(k))
+                .for_each(|(q, x)| T::VecDotType::from_float(x, q));
+        }
         dst.par_chunks_mut(ROWS_PER_TASK)
             .enumerate()
             .for_each(|(task, out)| {
@@ -903,8 +910,13 @@ impl QTensor {
             .to_vec1::<f32>()?;
         let mut h = vec![0f32; batch * topk * width];
         let mut hu = vec![0f32; batch * topk * width];
-        g.indexed_matmul_t((experts, width, k), &lhs, 1, &ids, topk, &mut h)?;
-        u.indexed_matmul_t((experts, width, k), &lhs, 1, &ids, topk, &mut hu)?;
+        // Gate and up together, so one wake of the pool serves both.
+        let (rg, ru) = rayon::join(
+            || g.indexed_matmul_t((experts, width, k), &lhs, 1, &ids, topk, &mut h),
+            || u.indexed_matmul_t((experts, width, k), &lhs, 1, &ids, topk, &mut hu),
+        );
+        rg?;
+        ru?;
         for (h, u) in h.iter_mut().zip(&hu) {
             *h = *h / (1.0 + (-*h).exp()) * u;
         }
@@ -1183,7 +1195,7 @@ impl QTensor {
             let slice = cpu.as_slice::<f32>()?;
             let offset = lhs.layout().start_offset();
             let lhs_data = &slice[offset..offset + m * k];
-            let lhs_q = repack_x86::quantize_lhs(lhs_data, m, k);
+            let lhs_q = repack_x86::quantize_lhs(dtype, lhs_data, m, k);
             let packs: Vec<&repack_x86::PackedX86> = ts
                 .iter()
                 .enumerate()
