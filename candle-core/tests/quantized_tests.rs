@@ -1117,6 +1117,9 @@ fn ggml_reference_matmul_error(dtype: GgmlDType) -> Result<f32> {
 
         // Not from the ggml repo.
         GgmlDType::Q8K => 0.00065,
+        // Not from the ggml repo: measured with the port of its quantizer (no importance weights).
+        GgmlDType::IQ4NL => 0.0028,
+        GgmlDType::IQ4XS => 0.0026,
     };
     Ok(err)
 }
@@ -1767,6 +1770,69 @@ fn bench_qmatmul_prefill_cpu() -> Result<()> {
                 m as f64 / secs
             );
         }
+    }
+    Ok(())
+}
+
+fn quantize_iq4(device: &Device) -> Result<()> {
+    ggml_quantization_error_test(GgmlDType::IQ4NL, device, GGML_MAX_QUANTIZATION_TOTAL_ERROR)?;
+    ggml_quantization_error_test(GgmlDType::IQ4XS, device, GGML_MAX_QUANTIZATION_TOTAL_ERROR)?;
+    Ok(())
+}
+
+test_device!(
+    quantize_iq4,
+    quantize_iq4_cpu,
+    quantize_iq4_cuda,
+    quantize_iq4_metal
+);
+
+#[test]
+fn quantized_mm_iq4() -> Result<()> {
+    use quantized::iq_quants::{BlockIQ4nl, BlockIQ4xs};
+    ggml_matmul_error_test::<BlockIQ4nl>()?;
+    ggml_matmul_error_test::<BlockIQ4xs>()?;
+    Ok(())
+}
+
+/// A block written by hand in ggml's layout (as a GGUF stores it) dequantizes to the levels its codes name.
+#[test]
+fn dequantize_iq4_blocks() -> Result<()> {
+    use quantized::iq_quants::KVALUES_IQ4NL;
+    // IQ4_NL: f16 scale 0.5, then 16 bytes: byte j holds code j % 16 low and 15 - j % 16 high.
+    let mut nl = half::f16::from_f32(0.5).to_le_bytes().to_vec();
+    nl.extend((0..16u8).map(|j| j | ((15 - j) << 4)));
+    let q = quantized::QTensor::new(
+        quantized::QStorage::from_data(Cow::Borrowed(&nl), &Device::Cpu, GgmlDType::IQ4NL)?,
+        (32,),
+    )?;
+    let got = q.dequantize(&Device::Cpu)?.to_vec1::<f32>()?;
+    let want: Vec<f32> = (0..16)
+        .map(|j| 0.5 * KVALUES_IQ4NL[j] as f32)
+        .chain((0..16).map(|j| 0.5 * KVALUES_IQ4NL[15 - j] as f32))
+        .collect();
+    assert_eq!(got, want);
+
+    // IQ4_XS: f16 scale 0.25; block ib's 6-bit scale is 32 + ib - 4 (low nibbles in scales_l, high bits in
+    // scales_h), every code 15.
+    let mut xs = half::f16::from_f32(0.25).to_le_bytes().to_vec();
+    let ls: Vec<u16> = (0..8).map(|ib| 32 + ib - 4).collect();
+    let scales_h: u16 = (0..8).map(|ib| (ls[ib] >> 4) << (2 * ib)).sum();
+    xs.extend(scales_h.to_le_bytes());
+    xs.extend((0..4).map(|i| ((ls[2 * i] & 0xf) | ((ls[2 * i + 1] & 0xf) << 4)) as u8));
+    xs.extend([0xffu8; 128]);
+    let q = quantized::QTensor::new(
+        quantized::QStorage::from_data(Cow::Borrowed(&xs), &Device::Cpu, GgmlDType::IQ4XS)?,
+        (256,),
+    )?;
+    let got = q.dequantize(&Device::Cpu)?.to_vec1::<f32>()?;
+    for (i, v) in got.iter().enumerate() {
+        let ib = (i / 32) as f32;
+        assert_eq!(
+            *v,
+            0.25 * (ib - 4.0) * KVALUES_IQ4NL[15] as f32,
+            "element {i}"
+        );
     }
     Ok(())
 }
