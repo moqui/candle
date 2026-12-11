@@ -14,7 +14,7 @@
 //! ```
 //!
 //! On CUDA one launch covers every head and token (one block per head, each thread a column of the state in its
-//! registers); the CPU runs the same loops.
+//! registers); the CPU runs blocks of a head's value columns in parallel, a row of the state at a time.
 
 use candle::{CpuStorage, DType, Layout, Result, Shape, Tensor};
 
@@ -107,6 +107,137 @@ fn sigmoid(x: f32) -> f32 {
     1.0 / (1.0 + (-x).exp())
 }
 
+/// The value columns of a head that a CPU task takes, where the head's width allows (else the widest that divides it).
+const COLS: usize = 32;
+
+/// A contiguous f32 input, borrowed.
+fn slice<'a>(s: &'a CpuStorage, l: &Layout) -> Result<&'a [f32]> {
+    let (Some((o1, o2)), CpuStorage::F32(v)) = (l.contiguous_offsets(), s) else {
+        candle::bail!("gated_delta_net: inputs must be contiguous f32")
+    };
+    Ok(&v[o1..o2])
+}
+
+/// What a CPU task reads: the normalized queries and keys `(T, 2 * k_heads * head_dim)`, the values in `qkv`, and beta
+/// and the decay `(T, v_heads)`.
+struct Run<'a> {
+    qk: &'a [f32],
+    qkv: &'a [f32],
+    beta: &'a [f32],
+    decay: &'a [f32],
+    hk: usize,
+    hv: usize,
+    d: usize,
+    width: usize,
+    scale: f32,
+}
+
+impl Run<'_> {
+    /// Value head `h`'s columns `j0..j0 + C` over the tokens: `s` is that block of the state, a row per key dim;
+    /// `o` gets each token's output columns (before the norm). With AVX2 where the CPU has it.
+    fn block_dispatch<const C: usize>(
+        &self,
+        h: usize,
+        j0: usize,
+        s: &mut [[f32; C]],
+        o: &mut [[f32; C]],
+    ) {
+        #[cfg(target_arch = "x86_64")]
+        if is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma") {
+            // SAFETY: the CPU has the features the function is compiled for.
+            unsafe { self.block_avx2(h, j0, s, o) };
+            return;
+        }
+        self.block(h, j0, s, o)
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2,fma")]
+    unsafe fn block_avx2<const C: usize>(
+        &self,
+        h: usize,
+        j0: usize,
+        s: &mut [[f32; C]],
+        o: &mut [[f32; C]],
+    ) {
+        self.block(h, j0, s, o)
+    }
+
+    // S^T k and S^T q accumulate the rows of S scaled by k and q, so each step is a run over the block's columns.
+    #[inline(always)]
+    fn block<const C: usize>(&self, h: usize, j0: usize, s: &mut [[f32; C]], o: &mut [[f32; C]]) {
+        let (hk, hv, d) = (self.hk, self.hv, self.d);
+        let kh = h % hk;
+        for (ti, o) in o.iter_mut().enumerate() {
+            let base = ti * 2 * hk * d;
+            let q = &self.qk[base + kh * d..base + (kh + 1) * d];
+            let k = &self.qk[base + hk * d + kh * d..base + hk * d + (kh + 1) * d];
+            let v0 = ti * self.width + 2 * hk * d + h * d + j0;
+            let v = &self.qkv[v0..v0 + C];
+            let (beta, decay) = (self.beta[ti * hv + h], self.decay[ti * hv + h]);
+            let mut ks = [0f32; C];
+            for (si, &ki) in s.iter_mut().zip(k) {
+                for j in 0..C {
+                    si[j] *= decay;
+                    ks[j] += si[j] * ki;
+                }
+            }
+            let mut delta = [0f32; C];
+            for j in 0..C {
+                delta[j] = (v[j] - ks[j]) * beta;
+            }
+            let mut acc = [0f32; C];
+            for (si, (&ki, &qi)) in s.iter_mut().zip(k.iter().zip(q)) {
+                for j in 0..C {
+                    si[j] += ki * delta[j];
+                    acc[j] += si[j] * qi;
+                }
+            }
+            for j in 0..C {
+                o[j] = acc[j] * self.scale;
+            }
+        }
+    }
+}
+
+/// The rule over the tokens in tasks of `C` value columns of a head, into the state `s_all` `(v_heads, d, d)` and
+/// the outputs `o_all` `(T, v_heads, d)` before the norm; `state` is the state before.
+fn rule<const C: usize>(
+    (run, state, t, s_all, o_all): (&Run, &[f32], usize, &mut [f32], &mut [f32]),
+) {
+    use rayon::prelude::*;
+    let (hv, d) = (run.hv, run.d);
+    let blocks = d / C;
+    // Each task's block of the state after the tokens, and its outputs.
+    type Block<const C: usize> = Vec<[f32; C]>;
+    let parts: Vec<(Block<C>, Block<C>)> = (0..hv * blocks)
+        .into_par_iter()
+        .map(|task| {
+            let (h, j0) = (task / blocks, (task % blocks) * C);
+            let mut s: Block<C> = (0..d)
+                .map(|i| {
+                    let at = h * d * d + i * d + j0;
+                    state[at..at + C].try_into().expect("C values")
+                })
+                .collect();
+            let mut o = vec![[0f32; C]; t];
+            run.block_dispatch(h, j0, &mut s, &mut o);
+            (s, o)
+        })
+        .collect();
+    for (task, (s, o)) in parts.iter().enumerate() {
+        let (h, j0) = (task / blocks, (task % blocks) * C);
+        for (i, src) in s.iter().enumerate() {
+            let at = h * d * d + i * d + j0;
+            s_all[at..at + C].copy_from_slice(src);
+        }
+        for (ti, src) in o.iter().enumerate() {
+            let at = (ti * hv + h) * d + j0;
+            o_all[at..at + C].copy_from_slice(src);
+        }
+    }
+}
+
 fn cpu_f32(t: &Tensor) -> Result<Vec<f32>> {
     t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
 }
@@ -125,15 +256,13 @@ impl candle::CustomOp3 for GatedDeltaNet {
         s3: &CpuStorage,
         l3: &Layout,
     ) -> Result<(CpuStorage, Shape)> {
-        let slice = |s: &CpuStorage, l: &Layout| -> Result<Vec<f32>> {
-            let (Some((o1, o2)), CpuStorage::F32(v)) = (l.contiguous_offsets(), s) else {
-                candle::bail!("gated_delta_net: inputs must be contiguous f32")
-            };
-            Ok(v[o1..o2].to_vec())
-        };
         let (qkv, ba, state) = (slice(s1, l1)?, slice(s2, l2)?, slice(s3, l3)?);
-        let (z, dt_bias, a, norm) = (
-            cpu_f32(&self.z)?,
+        let (z_storage, z_layout) = self.z.storage_and_layout();
+        let candle::Storage::Cpu(z_cpu) = &*z_storage else {
+            candle::bail!("gated_delta_net: z must be on the CPU")
+        };
+        let z = slice(z_cpu, z_layout)?;
+        let (dt_bias, a, norm) = (
             cpu_f32(&self.dt_bias)?,
             cpu_f32(&self.a)?,
             cpu_f32(&self.norm)?,
@@ -148,47 +277,63 @@ impl candle::CustomOp3 for GatedDeltaNet {
         } = self.cfg;
         let t = self.t;
         let width = (2 * hk + hv) * d;
+        use rayon::prelude::*;
+        // Per (token, key head) the normalized query and key; per (token, value head) beta and the decay.
+        let mut qk = vec![0f32; t * 2 * hk * d];
+        let mut beta = vec![0f32; t * hv];
+        let mut decay = vec![0f32; t * hv];
+        qk.par_chunks_mut(2 * hk * d)
+            .zip(beta.par_chunks_mut(hv).zip(decay.par_chunks_mut(hv)))
+            .enumerate()
+            .for_each(|(ti, (dst, (beta, decay)))| {
+                let row = &qkv[ti * width..ti * width + 2 * hk * d];
+                for (src, dst) in row.chunks_exact(d).zip(dst.chunks_exact_mut(d)) {
+                    let n = (src.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
+                    for (o, v) in dst.iter_mut().zip(src) {
+                        *o = v / n;
+                    }
+                }
+                for h in 0..hv {
+                    beta[h] = sigmoid(ba[ti * 2 * hv + h]);
+                    decay[h] = (softplus(ba[ti * 2 * hv + hv + h] + dt_bias[h]) * a[h]).exp();
+                }
+            });
+        let run = Run {
+            qk: &qk,
+            qkv,
+            beta: &beta,
+            decay: &decay,
+            hk,
+            hv,
+            d,
+            width,
+            scale,
+        };
+        // The value columns of a head are independent until the output's norm, so each task is a head's block of
+        // COLS columns over the tokens in order, its state (16 KB at head_dim 128) in L1.
         let mut out = vec![0f32; t * hv * d + hv * d * d];
         let (o_all, s_all) = out.split_at_mut(t * hv * d);
-        s_all.copy_from_slice(&state);
-        let l2 = |x: &[f32]| -> Vec<f32> {
-            let n = (x.iter().map(|v| v * v).sum::<f32>() + eps).sqrt();
-            x.iter().map(|v| v / n).collect()
-        };
-        let mut o = vec![0f32; d];
-        for h in 0..hv {
-            let kh = h % hk;
-            let s = &mut s_all[h * d * d..(h + 1) * d * d];
-            for ti in 0..t {
-                let row = &qkv[ti * width..(ti + 1) * width];
-                let q = l2(&row[kh * d..(kh + 1) * d]);
-                let k = l2(&row[hk * d + kh * d..hk * d + (kh + 1) * d]);
-                let v = &row[2 * hk * d + h * d..2 * hk * d + (h + 1) * d];
-                let beta = sigmoid(ba[ti * 2 * hv + h]);
-                let decay = (softplus(ba[ti * 2 * hv + hv + h] + dt_bias[h]) * a[h]).exp();
-                for e in s.iter_mut() {
-                    *e *= decay;
-                }
-                for j in 0..d {
-                    let ks: f32 = (0..d).map(|i| s[i * d + j] * k[i]).sum();
-                    let delta = (v[j] - ks) * beta;
-                    for i in 0..d {
-                        s[i * d + j] += k[i] * delta;
-                    }
-                    o[j] = (0..d).map(|i| s[i * d + j] * q[i]).sum::<f32>() * scale;
-                }
-                let rms = (o.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
-                for j in 0..d {
-                    let zz = z[ti * hv * d + h * d + j];
-                    let gate = if gate_silu {
-                        zz * sigmoid(zz)
-                    } else {
-                        sigmoid(zz)
-                    };
-                    o_all[(ti * hv + h) * d + j] = o[j] / rms * norm[j] * gate;
-                }
-            }
+        let blocks = (&run, state, t, s_all, &mut *o_all);
+        match d {
+            d if d % COLS == 0 => rule::<COLS>(blocks),
+            d if d % 16 == 0 => rule::<16>(blocks),
+            d if d % 8 == 0 => rule::<8>(blocks),
+            d if d % 4 == 0 => rule::<4>(blocks),
+            _ => rule::<1>(blocks),
         }
+        o_all.par_chunks_mut(d).enumerate().for_each(|(th, o)| {
+            let (ti, h) = (th / hv, th % hv);
+            let rms = (o.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
+            let zs = &z[ti * hv * d + h * d..ti * hv * d + (h + 1) * d];
+            for ((dst, &zz), &nj) in o.iter_mut().zip(zs).zip(&norm) {
+                let gate = if gate_silu {
+                    zz * sigmoid(zz)
+                } else {
+                    sigmoid(zz)
+                };
+                *dst = *dst / rms * nj * gate;
+            }
+        });
         let n = out.len();
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }

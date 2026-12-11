@@ -7,6 +7,10 @@
 //!
 //! On CUDA each is one launch (candle-kernels' `hyper.cu`); the CPU runs the same loops. All f32.
 
+use rayon::prelude::*;
+
+/// The fewest values an operation shares out on the CPU's pool: a decode step's few stay on the calling thread.
+const PAR_FROM: usize = 1 << 16;
 use candle::{CpuStorage, Layout, Result, Shape, Tensor};
 
 fn cpu_slice<'a>(s: &'a CpuStorage, l: &Layout, what: &str) -> Result<&'a [f32]> {
@@ -70,12 +74,24 @@ impl candle::CustomOp2 for HcNorm {
         let (x, w) = (cpu_slice(s1, l1, "hc_norm")?, cpu_slice(s2, l2, "hc_norm")?);
         let (_, hc, d) = l1.shape().dims3()?;
         let mut y = vec![0f32; x.len()];
-        for (rs, (xr, yr)) in x.chunks_exact(d).zip(y.chunks_exact_mut(d)).enumerate() {
+        let eps = self.eps;
+        let row = |rs: usize, (xr, yr): (&[f32], &mut [f32])| {
             let ws = &w[(rs % hc) * d..(rs % hc + 1) * d];
-            let inv = 1.0 / (xr.iter().map(|v| v * v).sum::<f32>() / d as f32 + self.eps).sqrt();
+            let inv = 1.0 / (xr.iter().map(|v| v * v).sum::<f32>() / d as f32 + eps).sqrt();
             for ((y, x), w) in yr.iter_mut().zip(xr).zip(ws) {
                 *y = x * inv * w;
             }
+        };
+        if x.len() < PAR_FROM {
+            x.chunks_exact(d)
+                .zip(y.chunks_exact_mut(d))
+                .enumerate()
+                .for_each(|(rs, p)| row(rs, p));
+        } else {
+            x.par_chunks_exact(d)
+                .zip(y.par_chunks_exact_mut(d))
+                .enumerate()
+                .for_each(|(rs, p)| row(rs, p));
         }
         Ok((CpuStorage::F32(y), l1.shape().clone()))
     }
@@ -153,16 +169,25 @@ impl candle::CustomOp2 for HcMix {
         let (xn, gate) = (cpu_slice(s1, l1, "hc_mix")?, cpu_slice(s2, l2, "hc_mix")?);
         let (rows, hc, d) = l1.shape().dims3()?;
         let mut y = vec![0f32; rows * d];
-        for r in 0..rows {
+        let row = |r: usize, yr: &mut [f32]| {
             for s in 0..hc {
                 let at = (r * hc + s) * d;
-                for j in 0..d {
-                    y[r * d + j] += xn[at + j] / (1.0 + (-gate[at + j]).exp());
+                for ((y, x), g) in yr.iter_mut().zip(&xn[at..at + d]).zip(&gate[at..at + d]) {
+                    *y += x / (1.0 + (-g).exp());
                 }
             }
-            for v in &mut y[r * d..(r + 1) * d] {
+            for v in yr.iter_mut() {
                 *v /= hc as f32;
             }
+        };
+        if xn.len() < PAR_FROM {
+            y.chunks_exact_mut(d)
+                .enumerate()
+                .for_each(|(r, yr)| row(r, yr));
+        } else {
+            y.par_chunks_exact_mut(d)
+                .enumerate()
+                .for_each(|(r, yr)| row(r, yr));
         }
         Ok((CpuStorage::F32(y), Shape::from((rows, d))))
     }
@@ -243,12 +268,22 @@ impl candle::CustomOp3 for HcCombine {
         let inject = cpu_slice(s3, l3, "hc_combine")?;
         let (_, hc, d) = l1.shape().dims3()?;
         let mut y = res.to_vec();
-        for (rs, yr) in y.chunks_exact_mut(d).enumerate() {
-            let w = 2.0 / (1.0 + (-inject[rs] * self.scale).exp());
+        let scale = self.scale;
+        let row = |rs: usize, yr: &mut [f32]| {
+            let w = 2.0 / (1.0 + (-inject[rs] * scale).exp());
             let o = &out[(rs / hc) * d..(rs / hc + 1) * d];
             for (y, o) in yr.iter_mut().zip(o) {
                 *y += o * w;
             }
+        };
+        if y.len() < PAR_FROM {
+            y.chunks_exact_mut(d)
+                .enumerate()
+                .for_each(|(rs, yr)| row(rs, yr));
+        } else {
+            y.par_chunks_exact_mut(d)
+                .enumerate()
+                .for_each(|(rs, yr)| row(rs, yr));
         }
         Ok((CpuStorage::F32(y), l1.shape().clone()))
     }

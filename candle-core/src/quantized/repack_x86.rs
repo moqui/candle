@@ -9,6 +9,8 @@ use super::{GgmlType, QuantizedType};
 use half::f16;
 
 pub(crate) const TILE_N: usize = 16;
+// The fewest rows of a matrix whose last tile may be partial.
+const PARTIAL_TILE_FROM: usize = 128;
 
 // One k-superblock (256 values) for 16 output rows.
 #[repr(C)]
@@ -45,7 +47,10 @@ pub(crate) fn select(dtype: super::GgmlDType, m: usize, n: usize, k: usize) -> b
     let Some(lv) = level() else {
         return false;
     };
-    if k == 0 || !n.is_multiple_of(TILE_N) || !k.is_multiple_of(QK_K) {
+    // A last tile of fewer than 16 rows (zero rows after the matrix's, columns stored masked) on the 512-bit kernels,
+    // for a matrix of enough tiles that the padding costs little (Qwen4's 260-row hyper-connection projection).
+    let partial_ok = lv == X86Level::Avx512Vnni && n >= PARTIAL_TILE_FROM;
+    if k == 0 || !k.is_multiple_of(QK_K) || (!n.is_multiple_of(TILE_N) && !partial_ok) {
         return false;
     }
     match dtype {
@@ -92,7 +97,7 @@ fn get_scale_min_k4(j: usize, scales: &[u8; 12]) -> (u8, u8) {
 pub(crate) fn pack_q4k(storage: &dyn QuantizedType, n: usize, k: usize) -> PackedX86 {
     let blocks = q4k_blocks(storage);
     let kb = k / QK_K;
-    let n_tiles = n / TILE_N;
+    let n_tiles = n.div_ceil(TILE_N);
     let mut out: Vec<TileQ4K> = Vec::with_capacity(n_tiles * kb);
     for t in 0..n_tiles {
         for b in 0..kb {
@@ -101,7 +106,7 @@ pub(crate) fn pack_q4k(storage: &dyn QuantizedType, n: usize, k: usize) -> Packe
                 mins: [[0.0; TILE_N]; 8],
                 qs: [0; QK_K / 8 * TILE_N * 4],
             };
-            for r in 0..TILE_N {
+            for r in 0..TILE_N.min(n - t * TILE_N) {
                 let blk = &blocks[(t * TILE_N + r) * kb + b];
                 let d = blk.d.to_f32();
                 let dmin = blk.dmin.to_f32();
@@ -136,7 +141,7 @@ pub(crate) fn pack_q4k(storage: &dyn QuantizedType, n: usize, k: usize) -> Packe
 pub(crate) fn pack_q6k(storage: &dyn QuantizedType, n: usize, k: usize) -> PackedX86 {
     let blocks = q6k_blocks(storage);
     let kb = k / QK_K;
-    let n_tiles = n / TILE_N;
+    let n_tiles = n.div_ceil(TILE_N);
     let mut out: Vec<TileQ6K> = Vec::with_capacity(n_tiles * kb);
     for t in 0..n_tiles {
         for b in 0..kb {
@@ -144,7 +149,7 @@ pub(crate) fn pack_q6k(storage: &dyn QuantizedType, n: usize, k: usize) -> Packe
                 scales: [[0.0; TILE_N]; 16],
                 qs: [0; QK_K / 4 * TILE_N * 4],
             };
-            for r in 0..TILE_N {
+            for r in 0..TILE_N.min(n - t * TILE_N) {
                 let blk = &blocks[(t * TILE_N + r) * kb + b];
                 let d = blk.d.to_f32();
                 for sub in 0..16 {
@@ -177,7 +182,7 @@ pub(crate) fn pack_q6k(storage: &dyn QuantizedType, n: usize, k: usize) -> Packe
 pub(crate) fn pack_q8_0(storage: &dyn QuantizedType, n: usize, k: usize) -> PackedX86 {
     let blocks = q8_0_blocks(storage);
     let kb = k / QK8_0;
-    let n_tiles = n / TILE_N;
+    let n_tiles = n.div_ceil(TILE_N);
     let mut out: Vec<TileQ8_0> = Vec::with_capacity(n_tiles * kb);
     for t in 0..n_tiles {
         for b in 0..kb {
@@ -185,7 +190,7 @@ pub(crate) fn pack_q8_0(storage: &dyn QuantizedType, n: usize, k: usize) -> Pack
                 d: [f16::ZERO; TILE_N],
                 qs: [0; QK8_0 * TILE_N],
             };
-            for r in 0..TILE_N {
+            for r in 0..TILE_N.min(n - t * TILE_N) {
                 let blk = &blocks[(t * TILE_N + r) * kb + b];
                 tile.d[r] = blk.d;
                 for g in 0..QK8_0 / 4 {
@@ -402,8 +407,18 @@ unsafe fn matmul_unit_512_q8_0(
             &mut acc,
         );
     }
+    let mask = cols_mask(n, nt);
     for (i, row) in acc[..mt].iter().enumerate() {
-        _mm512_storeu_ps(dst_ptr.add((m0 + i) * n + nt * TILE_N), row[0]);
+        _mm512_mask_storeu_ps(dst_ptr.add((m0 + i) * n + nt * TILE_N), mask, row[0]);
+    }
+}
+
+// The columns of tile `nt` within the matrix's `n`: all 16 but in a last, partial tile.
+#[cfg(target_arch = "x86_64")]
+fn cols_mask(n: usize, nt: usize) -> u16 {
+    match n - nt * TILE_N {
+        c if c >= TILE_N => u16::MAX,
+        c => (1u16 << c) - 1,
     }
 }
 
@@ -473,8 +488,9 @@ unsafe fn matmul_unit_512(
             }
         }
     }
+    let mask = cols_mask(n, nt);
     for (i, row) in acc[..mt].iter().enumerate() {
-        _mm512_storeu_ps(dst_ptr.add((m0 + i) * n + nt * TILE_N), row[0]);
+        _mm512_mask_storeu_ps(dst_ptr.add((m0 + i) * n + nt * TILE_N), mask, row[0]);
     }
 }
 
@@ -547,7 +563,7 @@ pub(crate) fn matmul_tiles(
     {
         let lv = level().expect("select() gated");
         let kb = k / QK_K;
-        let n_tiles = n / TILE_N;
+        let n_tiles = n.div_ceil(TILE_N);
         let mt_step = kernels::MAX_MT;
         let dst_ptr = dst.as_mut_ptr() as usize;
         let total_units = n_tiles * m.div_ceil(mt_step);
@@ -691,7 +707,7 @@ pub(crate) fn gemv_fused(
         let mut total = 0usize;
         for (i, (_p, n)) in parts.iter().enumerate() {
             metas.push((*n, dsts[i].as_mut_ptr() as usize, total));
-            total += (n / TILE_N) * m_units;
+            total += n.div_ceil(TILE_N) * m_units;
         }
         let parts_ref = parts;
         crate::utils::barrier_pool().execute_chunked(total, |range| {

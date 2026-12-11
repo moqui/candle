@@ -1,9 +1,8 @@
-use candle::{Device, Result, Tensor};
+use candle::{DType, Device, Result, Tensor};
 use candle_nn::gated_delta_net::{gated_delta_net, GatedDeltaNetConfig};
 
 const HK: usize = 2;
 const HV: usize = 4;
-const D: usize = 64;
 const T: usize = 5;
 
 fn sigmoid(x: f32) -> f32 {
@@ -12,7 +11,7 @@ fn sigmoid(x: f32) -> f32 {
 
 /// The rule a scalar at a time, written from the formulas in the module doc.
 #[allow(clippy::too_many_arguments)]
-fn reference(
+fn reference<const D: usize>(
     qkv: &[f32],
     ba: &[f32],
     z: &[f32],
@@ -65,7 +64,7 @@ fn reference(
     (out, s)
 }
 
-fn run(device: &Device) -> Result<()> {
+fn run<const D: usize>(device: &Device) -> Result<()> {
     let cpu = &Device::Cpu;
     let r = |shape: &[usize], scale: f64| -> Result<Tensor> {
         (Tensor::randn(0f32, 1.0, shape, cpu)? * scale)?.to_dtype(candle::DType::F32)
@@ -86,7 +85,7 @@ fn run(device: &Device) -> Result<()> {
         gate_silu: false,
     };
     let v = |t: &Tensor| t.flatten_all().unwrap().to_vec1::<f32>().unwrap();
-    let (want_out, want_state) = reference(
+    let (want_out, want_state) = reference::<D>(
         &v(&qkv),
         &v(&ba),
         &v(&z),
@@ -150,11 +149,49 @@ fn run(device: &Device) -> Result<()> {
 
 #[test]
 fn gated_delta_net_cpu() -> Result<()> {
-    run(&Device::Cpu)
+    // Heads of a whole number of the CPU's 32-column blocks, and of 4 and 16.
+    run::<64>(&Device::Cpu)?;
+    run::<12>(&Device::Cpu)?;
+    run::<48>(&Device::Cpu)
 }
 
 #[cfg(feature = "cuda")]
 #[test]
 fn gated_delta_net_cuda() -> Result<()> {
-    run(&Device::new_cuda(0)?)
+    run::<64>(&Device::new_cuda(0)?)
+}
+
+/// The CPU rule's time for a prompt at Qwen4's shape: `cargo test --release -p candle-nn --test gated_delta_net -- --ignored --nocapture`.
+#[test]
+#[ignore = "a timing"]
+fn gated_delta_net_cpu_time() -> Result<()> {
+    let dev = &Device::Cpu;
+    let (t, hk, hv, d) = (512, 16, 32, 128);
+    let qkv = Tensor::randn(0f32, 1.0, (t, (2 * hk + hv) * d), dev)?;
+    let ba = Tensor::randn(0f32, 1.0, (t, 2 * hv), dev)?;
+    let z = Tensor::randn(0f32, 1.0, (t, hv * d), dev)?;
+    let (dt, a, norm) = (
+        Tensor::randn(0f32, 1.0, hv, dev)?,
+        (Tensor::randn(0f32, 1.0, hv, dev)?.abs()? * -1.0)?,
+        Tensor::randn(0f32, 1.0, d, dev)?,
+    );
+    let state = Tensor::zeros((hv, d, d), DType::F32, dev)?;
+    let cfg = GatedDeltaNetConfig {
+        k_heads: hk,
+        v_heads: hv,
+        head_dim: d,
+        eps: 1e-6,
+        scale: 1.0 / (d as f32).sqrt(),
+        gate_silu: false,
+    };
+    gated_delta_net(&qkv, &ba, &z, &dt, &a, &norm, &state, cfg)?;
+    let started = std::time::Instant::now();
+    for _ in 0..5 {
+        gated_delta_net(&qkv, &ba, &z, &dt, &a, &norm, &state, cfg)?;
+    }
+    println!(
+        "gated_delta_net, {t} tokens: {:.2} ms",
+        started.elapsed().as_secs_f64() * 1e3 / 5.0
+    );
+    Ok(())
 }

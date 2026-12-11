@@ -16,6 +16,8 @@ pub mod iq_quants;
 pub mod k_quants;
 #[cfg(feature = "metal")]
 pub mod metal;
+#[cfg(target_arch = "x86_64")]
+pub(crate) mod moe_x86;
 pub mod repack;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod repack_x86;
@@ -451,6 +453,10 @@ impl GgmlDType {
     }
 }
 
+/// From this many tokens, the CPU's mixture-of-experts products go expert by expert: each expert's rows read once for
+/// all the tokens that chose it.
+const EXPERT_MAJOR_FROM: usize = 4;
+
 // A version of GgmlType without `vec_dot` so that it can be dyn boxed.
 pub trait QuantizedType: Send + Sync {
     fn dtype(&self) -> GgmlDType;
@@ -500,6 +506,8 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         use rayon::prelude::*;
         // Output rows per task: enough for the pool to share out a decode step's few (token, expert) pairs.
         const ROWS_PER_TASK: usize = 16;
+        // An expert's rows per task of the expert-major pass.
+        const EXPERT_ROWS_PER_TASK: usize = 32;
         if !k.is_multiple_of(T::BLCK_SIZE) || !k.is_multiple_of(T::VecDotType::BLCK_SIZE) {
             crate::bail!(
                 "indexed matmul: k {k} is not whole blocks of {:?}",
@@ -524,6 +532,23 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
         if let Some(&e) = ids.iter().find(|&&e| e as usize >= n_experts) {
             crate::bail!("indexed matmul: expert {e} of {n_experts}")
         }
+        // K-quants on AVX-512, for a prompt: each expert's row unpacked once and dotted with all its tokens.
+        #[cfg(target_arch = "x86_64")]
+        if batch >= EXPERT_MAJOR_FROM && moe_x86::supported(T::DTYPE) {
+            // SAFETY: the dtype is supported, k whole blocks, and the sizes were checked above.
+            unsafe {
+                moe_x86::indexed(
+                    T::DTYPE,
+                    &mut [(self.as_ptr() as *const u8, dst)],
+                    (n_experts, n, k),
+                    lhs,
+                    x_rows,
+                    ids,
+                    topk,
+                )
+            };
+            return Ok(());
+        }
         // Each input row quantized once, for all the experts that read it.
         // A decode step's few rows are quantized here: waking the pool for them costs more than the work.
         let mut xq = vec![T::VecDotType::zeros(); batch * x_rows * kxb];
@@ -536,18 +561,48 @@ impl<T: k_quants::GgmlType + Send + Sync> QuantizedType for Vec<T> {
                 .zip(lhs.par_chunks(k))
                 .for_each(|(q, x)| T::VecDotType::from_float(x, q));
         }
-        dst.par_chunks_mut(ROWS_PER_TASK)
-            .enumerate()
-            .for_each(|(task, out)| {
-                for (i, o) in out.iter_mut().enumerate() {
-                    let at = task * ROWS_PER_TASK + i;
-                    let (pair, row) = (at / n, at % n);
-                    let expert = ids[pair] as usize;
-                    let x = if x_rows == 1 { pair / topk } else { pair };
-                    let w = &self[(expert * n + row) * kb..(expert * n + row + 1) * kb];
-                    *o = T::vec_dot(k, w, &xq[x * kxb..(x + 1) * kxb]);
+        let x_of = |pair: usize| if x_rows == 1 { pair / topk } else { pair };
+        if batch < EXPERT_MAJOR_FROM {
+            dst.par_chunks_mut(ROWS_PER_TASK)
+                .enumerate()
+                .for_each(|(task, out)| {
+                    for (i, o) in out.iter_mut().enumerate() {
+                        let at = task * ROWS_PER_TASK + i;
+                        let (pair, row) = (at / n, at % n);
+                        let expert = ids[pair] as usize;
+                        let w = &self[(expert * n + row) * kb..(expert * n + row + 1) * kb];
+                        let x = x_of(pair);
+                        *o = T::vec_dot(k, w, &xq[x * kxb..(x + 1) * kxb]);
+                    }
+                });
+            return Ok(());
+        }
+        // Expert-major, for a prompt's many tokens: each expert's rows are read once, a slice of them at a time, for
+        // all the (token, choice) pairs that chose it, whose quantized rows stay in the cache meanwhile.
+        let mut pairs: Vec<Vec<u32>> = vec![Vec::new(); n_experts];
+        for (pair, &e) in ids.iter().enumerate() {
+            pairs[e as usize].push(pair as u32);
+        }
+        let slices = n.div_ceil(EXPERT_ROWS_PER_TASK);
+        let tasks: Vec<(usize, usize)> = (0..n_experts)
+            .filter(|&e| !pairs[e].is_empty())
+            .flat_map(|e| (0..slices).map(move |s| (e, s)))
+            .collect();
+        let out = dst.as_mut_ptr() as usize;
+        tasks.par_iter().for_each(|&(expert, slice)| {
+            let rows = slice * EXPERT_ROWS_PER_TASK..((slice + 1) * EXPERT_ROWS_PER_TASK).min(n);
+            for row in rows {
+                let w = &self[(expert * n + row) * kb..(expert * n + row + 1) * kb];
+                for &pair in &pairs[expert] {
+                    let pair = pair as usize;
+                    let x = x_of(pair);
+                    let v = T::vec_dot(k, w, &xq[x * kxb..(x + 1) * kxb]);
+                    // SAFETY: each (pair, row) of `dst` belongs to one task alone: the pair's expert and the row's
+                    // slice; the index is within `dst`, whose length was checked as batch * topk * n.
+                    unsafe { *(out as *mut f32).add(pair * n + row) = v };
                 }
-            });
+            }
+        });
         Ok(())
     }
 
@@ -860,6 +915,21 @@ impl QTensor {
         self.storage.data()
     }
 
+    /// Whether [`Self::moe_swiglu_cpu`] has its expert-major kernel for a prompt's tokens with experts of these dtypes
+    /// on this CPU (K-quants, gate's and up's alike, on x86 with AVX-512 VNNI). Without it a prompt's tokens go
+    /// through the vec-dot kernels, an expert's rows read for each.
+    pub fn moe_swiglu_cpu_prompt_kernel(gate: GgmlDType, up: GgmlDType, down: GgmlDType) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        {
+            gate == up && moe_x86::supported(gate) && moe_x86::supported(down)
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = (gate, up, down);
+            false
+        }
+    }
+
     /// A whole SwiGLU mixture-of-experts on the CPU, without tensors in between: for `x` `(batch, k)`, its chosen
     /// experts `ids` `(batch, topk)` and their `weights` `(batch, topk)`,
     /// `sum_j weights[b][j] * down[e](silu(gate[e] x[b]) * up[e] x[b])` with `e = ids[b][j]`, `(batch, n)`. `gate` and
@@ -908,6 +978,48 @@ impl QTensor {
             .to_dtype(crate::DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
+        // A prompt with K-quants on AVX-512: the whole mixture by moe_x86, with no buffer of every (token, choice)'s
+        // output.
+        #[cfg(target_arch = "x86_64")]
+        {
+            let block = |q: &QTensor| q.dtype().block_size();
+            let size = |q: &QTensor, rows: usize, cols: usize| {
+                rows * cols / block(q) * q.dtype().type_size()
+            };
+            if batch >= EXPERT_MAJOR_FROM
+                && g.dtype() == u.dtype()
+                && moe_x86::supported(g.dtype())
+                && moe_x86::supported(dn.dtype())
+                && k.is_multiple_of(k_quants::QK_K)
+                && width.is_multiple_of(k_quants::QK_K)
+                && g.storage_size_in_bytes() == size(gate, experts * width, k)
+                && u.storage_size_in_bytes() == size(up, experts * width, k)
+                && dn.storage_size_in_bytes() == size(down, experts * n, width)
+            {
+                if let Some(&e) = ids.iter().find(|&&e| e as usize >= experts) {
+                    crate::bail!("moe_swiglu_cpu: expert {e} of {experts}")
+                }
+                let mut out = vec![0f32; batch * n];
+                let wts = |q: &dyn QuantizedType| moe_x86::Weights {
+                    w: q.as_ptr(),
+                    dtype: q.dtype(),
+                };
+                // SAFETY: the dtypes are supported, gate's and up's alike, k and width whole superblocks, and the
+                // weights' sizes and the ids were checked above.
+                unsafe {
+                    moe_x86::moe_swiglu(
+                        [wts(g.as_ref()), wts(u.as_ref()), wts(dn.as_ref())],
+                        (experts, width, n, k),
+                        &lhs,
+                        &ids,
+                        &w,
+                        topk,
+                        &mut out,
+                    )
+                };
+                return Tensor::from_vec(out, (batch, n), x.device());
+            }
+        }
         let mut h = vec![0f32; batch * topk * width];
         let mut hu = vec![0f32; batch * topk * width];
         // Gate and up together, so one wake of the pool serves both.
@@ -917,13 +1029,24 @@ impl QTensor {
         );
         rg?;
         ru?;
-        for (h, u) in h.iter_mut().zip(&hu) {
-            *h = *h / (1.0 + (-*h).exp()) * u;
+        // A prompt's many rows on the pool; a decode step's on the calling thread.
+        use rayon::prelude::*;
+        let swiglu = |h: &mut [f32], u: &[f32]| {
+            for (h, u) in h.iter_mut().zip(u) {
+                *h = *h / (1.0 + (-*h).exp()) * u;
+            }
+        };
+        if batch > 1 {
+            h.par_chunks_mut(width)
+                .zip(hu.par_chunks(width))
+                .for_each(|(h, u)| swiglu(h, u));
+        } else {
+            swiglu(&mut h, &hu);
         }
         let mut y = vec![0f32; batch * topk * n];
         dn.indexed_matmul_t((experts, n, width), &h, topk, &ids, topk, &mut y)?;
         let mut out = vec![0f32; batch * n];
-        for (b, o) in out.chunks_exact_mut(n).enumerate() {
+        let sum = |b: usize, o: &mut [f32]| {
             for j in 0..topk {
                 let wj = w[b * topk + j];
                 let yr = &y[(b * topk + j) * n..(b * topk + j + 1) * n];
@@ -931,6 +1054,13 @@ impl QTensor {
                     *o += wj * y;
                 }
             }
+        };
+        if batch > 1 {
+            out.par_chunks_mut(n)
+                .enumerate()
+                .for_each(|(b, o)| sum(b, o));
+        } else {
+            sum(0, &mut out);
         }
         Tensor::from_vec(out, (batch, n), x.device())
     }

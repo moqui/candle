@@ -1842,15 +1842,30 @@ fn dequantize_iq4_blocks() -> Result<()> {
 #[test]
 fn indexed_moe_forward_cpu() -> Result<()> {
     let dev = &Device::Cpu;
-    let (experts, n, k, batch, topk) = (5, 64, 256, 3, 2);
-    for dtype in [GgmlDType::Q4K, GgmlDType::Q8_0, GgmlDType::IQ4XS] {
+    let (experts, n, k, topk) = (5, 64, 256, 2);
+    // Three tokens go pair by pair, six expert by expert (one expert chosen by none).
+    let id_sets = [
+        vec![4u32, 0, 2, 2, 1, 3],
+        vec![4u32, 0, 2, 4, 1, 3, 0, 2, 3, 4, 2, 0],
+    ];
+    for (dtype, ids) in [
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q8_0,
+        GgmlDType::IQ4XS,
+    ]
+    .into_iter()
+    .flat_map(|d| id_sets.iter().map(move |i| (d, i)))
+    {
+        let batch = ids.len() / topk;
         let w = Tensor::randn(0f32, 1.0, (experts, n, k), dev)?;
         // Quantized as rows, then viewed as (experts, n, k), as a GGUF stores experts.
         let rows = quantized::QTensor::quantize(&w.reshape((experts * n, k))?, dtype)?;
         let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
         let qw =
             quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (experts, n, k))?)?;
-        let ids = Tensor::from_vec(vec![4u32, 0, 2, 2, 1, 3], (batch, topk), dev)?;
+        let ids = Tensor::from_vec(ids.clone(), (batch, topk), dev)?;
         for x_rows in [1, topk] {
             let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), dev)?;
             let got = qw.indexed_moe_forward(&x, &ids)?;
@@ -1884,11 +1899,19 @@ fn indexed_moe_forward_cpu() -> Result<()> {
     Ok(())
 }
 
-/// The fused CPU SwiGLU mixture of experts gives the step-by-step indexed matmuls' result.
+/// The fused CPU SwiGLU mixture of experts gives the step-by-step indexed matmuls' result, for a decode step's few
+/// tokens and for a prompt's many (gate and up in one expert-major pass).
 #[test]
 fn moe_swiglu_cpu() -> Result<()> {
+    for batch in [3, 7] {
+        moe_swiglu_cpu_of(batch)?;
+    }
+    Ok(())
+}
+
+fn moe_swiglu_cpu_of(batch: usize) -> Result<()> {
     let dev = &Device::Cpu;
-    let (experts, width, n, k, batch, topk) = (5, 256, 256, 512, 3, 2);
+    let (experts, width, n, k, topk) = (5, 256, 256, 512, 2);
     let stacked =
         |e: usize, rows: usize, cols: usize, dtype: GgmlDType| -> Result<quantized::QTensor> {
             let w = Tensor::randn(0f32, 1.0, (e * rows, cols), dev)?;
@@ -1900,8 +1923,14 @@ fn moe_swiglu_cpu() -> Result<()> {
     let up = stacked(experts, width, k, GgmlDType::Q4K)?;
     let down = stacked(experts, n, width, GgmlDType::Q5K)?;
     let x = Tensor::randn(0f32, 1.0, (batch, k), dev)?;
-    let ids = Tensor::from_vec(vec![4u32, 0, 2, 2, 1, 3], (batch, topk), dev)?;
-    let weights = Tensor::from_vec(vec![0.7f32, 0.3, 0.5, 0.5, 0.9, 0.1], (batch, topk), dev)?;
+    let ids: Vec<u32> = (0..batch * topk)
+        .map(|i| (i * 3 % experts) as u32)
+        .collect();
+    let ids = Tensor::from_vec(ids, (batch, topk), dev)?;
+    let weights: Vec<f32> = (0..batch * topk)
+        .map(|i| if i % 2 == 0 { 0.7 } else { 0.3 })
+        .collect();
+    let weights = Tensor::from_vec(weights, (batch, topk), dev)?;
     let got = quantized::QTensor::moe_swiglu_cpu(&gate, &up, &down, &x, &ids, &weights)?;
 
     let x3 = x.unsqueeze(1)?;
@@ -1952,6 +1981,39 @@ fn q8_0_packed_matmul_matches_the_dot_products() -> Result<()> {
             assert!(
                 (g - want).abs() <= 1e-3 * want.abs().max(1.0),
                 "row {r} col {c}: {g} vs {want}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Matmuls whose weights have a row count that is not a multiple of 16 (Qwen4's 260-row hyper-connection projection)
+/// agree with the dequantized weights' product, on the packed x86 kernels where the CPU has them.
+#[test]
+fn packed_matmul_with_a_partial_tile() -> Result<()> {
+    let dev = &Device::Cpu;
+    for (dtype, n) in [
+        (GgmlDType::Q4K, 260),
+        (GgmlDType::Q6K, 140),
+        (GgmlDType::Q8_0, 260),
+        (GgmlDType::Q8_0, 129),
+    ] {
+        for m in [1, 6] {
+            let k = 512;
+            let w = Tensor::randn(0f32, 1.0, (n, k), dev)?;
+            let x = Tensor::randn(0f32, 1.0, (m, k), dev)?;
+            let q = quantized::QTensor::quantize(&w, dtype)?;
+            let want = x.matmul(&q.dequantize(dev)?.t()?)?;
+            let got = quantized::QMatMul::from_qtensor(q)?.forward(&x)?;
+            let err = (got - &want)?
+                .abs()?
+                .max_keepdim(1)?
+                .max(0)?
+                .to_vec1::<f32>()?[0];
+            let scale = want.abs()?.max_keepdim(1)?.max(0)?.to_vec1::<f32>()?[0];
+            assert!(
+                err < 0.03 * scale,
+                "{dtype:?} n {n} m {m}: {err} of {scale}"
             );
         }
     }

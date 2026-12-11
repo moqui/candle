@@ -140,14 +140,27 @@ impl candle::CustomOp3 for CausalConv1d {
             }
         };
         let mut out = vec![0f32; t * c + hist * c];
-        for ti in 0..t {
-            for ch in 0..c {
+        let token = |ti: usize, o: &mut [f32]| {
+            for (ch, o) in o.iter_mut().enumerate() {
                 let mut acc = 0f32;
                 for kk in 0..k {
                     acc += w[ch * k + kk] * row(ti + hist - (k - 1 - kk) * dilation, ch);
                 }
-                out[ti * c + ch] = if act { silu(acc) } else { acc };
+                *o = if act { silu(acc) } else { acc };
             }
+        };
+        // A prompt's tokens on the pool; a decode step's one on the calling thread.
+        use rayon::prelude::*;
+        if t > 1 {
+            out[..t * c]
+                .par_chunks_mut(c)
+                .enumerate()
+                .for_each(|(ti, o)| token(ti, o));
+        } else {
+            out[..t * c]
+                .chunks_mut(c)
+                .enumerate()
+                .for_each(|(ti, o)| token(ti, o));
         }
         for i in 0..hist {
             for ch in 0..c {
@@ -253,18 +266,32 @@ impl candle::CustomOp1 for TopkSoftmax {
         let logits = cpu(s, l, "topk_softmax")?;
         let TopkSoftmax { rows, e, k } = *self;
         let mut out = vec![0f32; 2 * rows * k];
-        let mut order: Vec<usize> = Vec::with_capacity(e);
-        for r in 0..rows {
+        let (ids, weights) = out.split_at_mut(rows * k);
+        // Each row's top k by a total order (larger first, then the lower index), selected and then sorted.
+        let row = |r: usize, ids: &mut [f32], weights: &mut [f32], order: &mut Vec<usize>| {
             let l = &logits[r * e..(r + 1) * e];
+            let cmp = |a: &usize, b: &usize| l[*b].total_cmp(&l[*a]).then(a.cmp(b));
             order.clear();
             order.extend(0..e);
-            order.sort_by(|&a, &b| l[b].total_cmp(&l[a]).then(a.cmp(&b)));
+            if k < e {
+                order.select_nth_unstable_by(k - 1, cmp);
+            }
+            order[..k].sort_by(cmp);
             let m = l[order[0]];
             let sum: f32 = order[..k].iter().map(|&i| (l[i] - m).exp()).sum();
             for (s, &i) in order[..k].iter().enumerate() {
-                out[r * k + s] = i as f32;
-                out[rows * k + r * k + s] = (l[i] - m).exp() / sum;
+                ids[s] = i as f32;
+                weights[s] = (l[i] - m).exp() / sum;
             }
+        };
+        use rayon::prelude::*;
+        if rows > 1 {
+            ids.par_chunks_mut(k)
+                .zip(weights.par_chunks_mut(k))
+                .enumerate()
+                .for_each_init(Vec::new, |order, (r, (i, w))| row(r, i, w, order));
+        } else {
+            row(0, ids, weights, &mut Vec::new());
         }
         Ok((CpuStorage::F32(out), Shape::from(2 * rows * k)))
     }
@@ -584,17 +611,21 @@ impl candle::CustomOp3 for AddGated {
         let v = self.v.to_dtype(DType::F32)?.to_vec1::<f32>()?;
         let n = v.len();
         let mut out = base.to_vec();
-        for (ti, o) in out.chunks_exact_mut(n).enumerate() {
-            let g = sigmoid(
-                x[ti * n..(ti + 1) * n]
-                    .iter()
-                    .zip(&v)
-                    .map(|(a, b)| a * b)
-                    .sum(),
-            );
+        let row = |ti: usize, o: &mut [f32]| {
+            let g = sigmoid(dot(&x[ti * n..(ti + 1) * n], &v));
             for (o, y) in o.iter_mut().zip(&y[ti * n..(ti + 1) * n]) {
                 *o += y * g;
             }
+        };
+        use rayon::prelude::*;
+        if out.len() > n {
+            out.par_chunks_exact_mut(n)
+                .enumerate()
+                .for_each(|(ti, o)| row(ti, o));
+        } else {
+            out.chunks_exact_mut(n)
+                .enumerate()
+                .for_each(|(ti, o)| row(ti, o));
         }
         Ok((CpuStorage::F32(out), l1.shape().clone()))
     }
@@ -980,6 +1011,19 @@ impl candle::InplaceOp3 for KvWrite {
     }
 }
 
+/// A dot product in eight running sums, which the compiler keeps in a vector register.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut acc = [0f32; 8];
+    let ((ac, ar), (bc, br)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    let tail: f32 = ar.iter().zip(br).map(|(x, y)| x * y).sum();
+    for (x, y) in ac.iter().zip(bc) {
+        for i in 0..8 {
+            acc[i] += x[i] * y[i];
+        }
+    }
+    acc.iter().sum::<f32>() + tail
+}
+
 /// Causal attention of `q` `(T, heads, head_dim)` over `cache` `(2, kv_heads, cap, head_dim)`, whose first `pos0 + T`
 /// positions are filled: token `t` sees positions up to `pos0 + t`, and query head `h` reads key and value head
 /// `h / (heads / kv_heads)`. Scores are scaled by `scale`; each head's output is multiplied by sigmoid of its gate, the
@@ -1060,16 +1104,19 @@ impl candle::CustomOp3 for AttentionGated {
         } = *self;
         let group = heads / hk;
         let mut out = vec![0f32; t * heads * d];
-        let mut scores = Vec::new();
-        for ti in 0..t {
-            let len = pos0 + ti + 1;
-            for h in 0..heads {
+        // Each (token, head) a task of the pool.
+        use rayon::prelude::*;
+        out.par_chunks_mut(d)
+            .enumerate()
+            .for_each_init(Vec::new, |scores, (at, o)| {
+                let (ti, h) = (at / heads, at % heads);
+                let len = pos0 + ti + 1;
                 let kvh = h / group;
-                let qr = &q[(ti * heads + h) * d..(ti * heads + h + 1) * d];
+                let qr = &q[at * d..(at + 1) * d];
                 scores.clear();
                 for j in 0..len {
                     let kr = &cache[(kvh * cap + j) * d..(kvh * cap + j + 1) * d];
-                    scores.push(qr.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale);
+                    scores.push(dot(qr, kr) * scale);
                 }
                 let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
                 let mut l = 0f32;
@@ -1077,19 +1124,17 @@ impl candle::CustomOp3 for AttentionGated {
                     *s = (*s - m).exp();
                     l += *s;
                 }
-                let o = &mut out[(ti * heads + h) * d..(ti * heads + h + 1) * d];
                 for (j, p) in scores.iter().enumerate() {
                     let vr = &cache[((hk + kvh) * cap + j) * d..((hk + kvh) * cap + j + 1) * d];
                     for (o, v) in o.iter_mut().zip(vr) {
                         *o += p * v;
                     }
                 }
-                let gate = &qg[(ti * heads + h) * 2 * d + d..(ti * heads + h + 1) * 2 * d];
+                let gate = &qg[at * 2 * d + d..(at + 1) * 2 * d];
                 for (o, g) in o.iter_mut().zip(gate) {
                     *o = *o / l * sigmoid(*g);
                 }
-            }
-        }
+            });
         Ok((CpuStorage::F32(out), Shape::from((t, heads * d))))
     }
 

@@ -262,7 +262,10 @@ pub(crate) fn try_matmul_f32(
         let dtype = storage.dtype();
         let lhs_q = super::repack_x86::quantize_lhs(dtype, lhs, m, k);
         if let (true, super::repack_x86::LhsQ::K(lhs_k)) = (
-            m >= 32 && dtype == super::GgmlDType::Q4K && super::repack_x86::amx_available(),
+            m >= 32
+                && n.is_multiple_of(16)
+                && dtype == super::GgmlDType::Q4K
+                && super::repack_x86::amx_available(),
             &lhs_q,
         ) {
             let tiles = packed

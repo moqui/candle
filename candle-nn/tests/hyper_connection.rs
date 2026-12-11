@@ -7,9 +7,17 @@ fn close(a: &Tensor, b: &Tensor, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Each op against the same arithmetic in plain tensor operations, on `device`.
+/// Each op against the same arithmetic in plain tensor operations, on `device`, for a decode step's few rows and a
+/// prompt's many (which the CPU shares out on its pool).
 fn run(device: &Device) -> Result<()> {
-    let (rows, hc, d) = (3, 4, 2048);
+    for rows in [3, 37] {
+        run_rows(device, rows)?;
+    }
+    Ok(())
+}
+
+fn run_rows(device: &Device, rows: usize) -> Result<()> {
+    let (hc, d) = (4, 2048);
     let x = Tensor::randn(0f32, 1.0, (rows, hc, d), device)?;
     let w = Tensor::randn(0f32, 1.0, (hc, d), device)?;
     let eps = 1e-6;
