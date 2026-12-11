@@ -48,6 +48,68 @@ pub fn gated_delta_net(
     state: &Tensor,
     cfg: GatedDeltaNetConfig,
 ) -> Result<(Tensor, Tensor)> {
+    let op = checked(qkv, ba, z, dt_bias, a, norm, state, cfg)?;
+    let (t, hv, d) = (op.t, cfg.v_heads, cfg.head_dim);
+    let both = qkv
+        .contiguous()?
+        .apply_op3_no_bwd(&ba.contiguous()?, &state.contiguous()?, &op)?;
+    let out = both.narrow(0, 0, t * hv * d)?.reshape((t, hv * d))?;
+    let state = both
+        .narrow(0, t * hv * d, hv * d * d)?
+        .reshape((hv, d, d))?;
+    // The state outlives the output, and a view would keep the output's memory too (a prompt's is the larger part):
+    // then it gets a buffer of its own.
+    let state = if t * hv * d > hv * d * d {
+        state.force_contiguous()?
+    } else {
+        state
+    };
+    Ok((out, state))
+}
+
+/// [`gated_delta_net`] on the CPU with `state` (contiguous) updated in place: returns the output. For a decode step,
+/// whose state (2 MB at Qwen4's size) would otherwise be a new buffer, faulted in and written whole, each call. A clone
+/// of `state` shares its storage and sees the update.
+#[allow(clippy::too_many_arguments)]
+pub fn gated_delta_net_in_place(
+    qkv: &Tensor,
+    ba: &Tensor,
+    z: &Tensor,
+    dt_bias: &Tensor,
+    a: &Tensor,
+    norm: &Tensor,
+    state: &Tensor,
+    cfg: GatedDeltaNetConfig,
+) -> Result<Tensor> {
+    let op = GatedDeltaStep {
+        rule: checked(qkv, ba, z, dt_bias, a, norm, state, cfg)?,
+        out: std::sync::Mutex::new(Vec::new()),
+    };
+    if !state.device().is_cpu() || !state.is_contiguous() {
+        candle::bail!("gated_delta_net_in_place: the state must be contiguous on the CPU")
+    }
+    state.inplace_op3(&qkv.contiguous()?, &ba.contiguous()?, &op)?;
+    let out = std::mem::take(
+        &mut *op
+            .out
+            .lock()
+            .map_err(|_| candle::Error::Msg("poisoned".into()))?,
+    );
+    Tensor::from_vec(out, (op.rule.t, cfg.v_heads * cfg.head_dim), state.device())
+}
+
+/// The shapes checked and the op made.
+#[allow(clippy::too_many_arguments)]
+fn checked(
+    qkv: &Tensor,
+    ba: &Tensor,
+    z: &Tensor,
+    dt_bias: &Tensor,
+    a: &Tensor,
+    norm: &Tensor,
+    state: &Tensor,
+    cfg: GatedDeltaNetConfig,
+) -> Result<GatedDeltaNet> {
     let (t, width) = qkv.dims2()?;
     let (hk, hv, d) = (cfg.k_heads, cfg.v_heads, cfg.head_dim);
     if width != (2 * hk + hv) * d || ba.dims2()? != (t, 2 * hv) || z.dims2()? != (t, hv * d) {
@@ -68,29 +130,54 @@ pub fn gated_delta_net(
     {
         candle::bail!("gated_delta_net: dt_bias, a, norm or state has the wrong shape")
     }
-    let op = GatedDeltaNet {
+    Ok(GatedDeltaNet {
         cfg,
         t,
         z: z.contiguous()?,
         dt_bias: dt_bias.contiguous()?,
         a: a.contiguous()?,
         norm: norm.contiguous()?,
-    };
-    let both = qkv
-        .contiguous()?
-        .apply_op3_no_bwd(&ba.contiguous()?, &state.contiguous()?, &op)?;
-    let out = both.narrow(0, 0, t * hv * d)?.reshape((t, hv * d))?;
-    let state = both
-        .narrow(0, t * hv * d, hv * d * d)?
-        .reshape((hv, d, d))?;
-    // The state outlives the output, and a view would keep the output's memory too (a prompt's is the larger part):
-    // then it gets a buffer of its own.
-    let state = if t * hv * d > hv * d * d {
-        state.force_contiguous()?
-    } else {
-        state
-    };
-    Ok((out, state))
+    })
+}
+
+/// The in-place op: the rule, and the output it leaves for the caller.
+struct GatedDeltaStep {
+    rule: GatedDeltaNet,
+    out: std::sync::Mutex<Vec<f32>>,
+}
+
+impl candle::InplaceOp3 for GatedDeltaStep {
+    fn name(&self) -> &'static str {
+        "gated-delta-net-in-place"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &mut CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        let (Some((o1, o2)), CpuStorage::F32(state)) = (l1.contiguous_offsets(), s1) else {
+            candle::bail!("gated_delta_net_in_place: the state must be contiguous f32")
+        };
+        let cfg = self.rule.cfg;
+        let mut out = vec![0f32; self.rule.t * cfg.v_heads * cfg.head_dim];
+        self.rule.cpu_rule(
+            slice(s2, l2)?,
+            slice(s3, l3)?,
+            None,
+            &mut state[o1..o2],
+            &mut out,
+        )?;
+        *self
+            .out
+            .lock()
+            .map_err(|_| candle::Error::Msg("poisoned".into()))? = out;
+        Ok(())
+    }
 }
 
 struct GatedDeltaNet {
@@ -248,48 +335,37 @@ fn rule<const C: usize>(
     }
 }
 
-/// One token's rule, a head a task, each head's state (`C` = head_dim) updated in place in its copy.
-fn heads_in_place<const C: usize>(
-    (run, state, _t, s_all, o_all): (&Run, &[f32], usize, &mut [f32], &mut [f32]),
-) {
+/// One token's rule, a head a task, each head's state (`C` = head_dim) updated in place in `s_all`.
+fn heads_in_place<const C: usize>(run: &Run, s_all: &mut [f32], o_all: &mut [f32]) {
     // The heads on the pool: a head's state (64 KB at 128) is little arithmetic, but reading and writing it from memory
     // is the cost, which one thread alone does at a fraction of the memory's speed.
     use rayon::prelude::*;
     let (s_heads, _) = s_all.as_chunks_mut::<C>();
     let (o_heads, _) = o_all.as_chunks_mut::<C>();
-    let (state_heads, _) = state.as_chunks::<C>();
     s_heads
         .as_chunks_mut::<C>()
         .0
         .par_iter_mut()
         .zip(o_heads.par_iter_mut())
-        .zip(state_heads.as_chunks::<C>().0.par_iter())
         .enumerate()
-        .for_each(|(h, ((s, o), before))| {
-            s.copy_from_slice(before);
-            run.block_dispatch(h, 0, s, std::slice::from_mut(o));
-        });
+        .for_each(|(h, (s, o))| run.block_dispatch(h, 0, s, std::slice::from_mut(o)));
 }
 
 fn cpu_f32(t: &Tensor) -> Result<Vec<f32>> {
     t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
 }
 
-impl candle::CustomOp3 for GatedDeltaNet {
-    fn name(&self) -> &'static str {
-        "gated-delta-net"
-    }
-
-    fn cpu_fwd(
+impl GatedDeltaNet {
+    /// The rule on the CPU into `s_all` (the state after) and `o_all` (the output): `state` is the state before, or
+    /// `None` when `s_all` holds it already.
+    fn cpu_rule(
         &self,
-        s1: &CpuStorage,
-        l1: &Layout,
-        s2: &CpuStorage,
-        l2: &Layout,
-        s3: &CpuStorage,
-        l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        let (qkv, ba, state) = (slice(s1, l1)?, slice(s2, l2)?, slice(s3, l3)?);
+        qkv: &[f32],
+        ba: &[f32],
+        state: Option<&[f32]>,
+        s_all: &mut [f32],
+        o_all: &mut [f32],
+    ) -> Result<()> {
         let (z_storage, z_layout) = self.z.storage_and_layout();
         let candle::Storage::Cpu(z_cpu) = &*z_storage else {
             candle::bail!("gated_delta_net: z must be on the CPU")
@@ -349,18 +425,33 @@ impl candle::CustomOp3 for GatedDeltaNet {
         };
         // The value columns of a head are independent until the output's norm, so each task is a head's block of
         // COLS columns over the tokens in order, its state (16 KB at head_dim 128) in L1.
-        let mut out = vec![0f32; t * hv * d + hv * d * d];
-        let (o_all, s_all) = out.split_at_mut(t * hv * d);
-        let blocks = (&run, state, t, s_all, &mut *o_all);
-        match d {
-            // A decode step: each head whole, in place in the state's copy, with no blocks gathered and put back.
-            128 if t == 1 => heads_in_place::<128>(blocks),
-            64 if t == 1 => heads_in_place::<64>(blocks),
-            d if d % COLS == 0 => rule::<COLS>(blocks),
-            d if d % 16 == 0 => rule::<16>(blocks),
-            d if d % 8 == 0 => rule::<8>(blocks),
-            d if d % 4 == 0 => rule::<4>(blocks),
-            _ => rule::<1>(blocks),
+        // A decode step: each head whole, updated in place in `s_all` (the state copied in first when it is given
+        // apart), with no blocks gathered and put back.
+        if t == 1 && matches!(d, 64 | 128) {
+            if let Some(state) = state {
+                s_all.copy_from_slice(state);
+            }
+            match d {
+                128 => heads_in_place::<128>(&run, s_all, o_all),
+                _ => heads_in_place::<64>(&run, s_all, o_all),
+            }
+        } else {
+            let copy;
+            let state = match state {
+                Some(state) => state,
+                None => {
+                    copy = s_all.to_vec();
+                    &copy
+                }
+            };
+            let blocks = (&run, state, t, &mut *s_all, &mut *o_all);
+            match d {
+                d if d % COLS == 0 => rule::<COLS>(blocks),
+                d if d % 16 == 0 => rule::<16>(blocks),
+                d if d % 8 == 0 => rule::<8>(blocks),
+                d if d % 4 == 0 => rule::<4>(blocks),
+                _ => rule::<1>(blocks),
+            }
         }
         let finish = |(th, o): (usize, &mut [f32])| {
             let (ti, h) = (th / hv, th % hv);
@@ -380,6 +471,29 @@ impl candle::CustomOp3 for GatedDeltaNet {
         } else {
             o_all.chunks_mut(d).enumerate().for_each(finish);
         }
+        Ok(())
+    }
+}
+
+impl candle::CustomOp3 for GatedDeltaNet {
+    fn name(&self) -> &'static str {
+        "gated-delta-net"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        let (qkv, ba, state) = (slice(s1, l1)?, slice(s2, l2)?, slice(s3, l3)?);
+        let (t, hv, d) = (self.t, self.cfg.v_heads, self.cfg.head_dim);
+        let mut out = vec![0f32; t * hv * d + hv * d * d];
+        let (o_all, s_all) = out.split_at_mut(t * hv * d);
+        self.cpu_rule(qkv, ba, Some(state), s_all, o_all)?;
         let n = out.len();
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }

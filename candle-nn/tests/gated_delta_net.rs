@@ -138,11 +138,27 @@ fn run<const D: usize, const T: usize>(device: &Device) -> Result<()> {
         cfg,
     )?;
     close(
-        &v(&Tensor::cat(&[o1, o2], 0)?),
+        &v(&Tensor::cat(&[o1, o2.clone()], 0)?),
         &want_out,
         "out in two runs",
     );
     close(&v(&s2), &want_state, "state in two runs");
+    // On the CPU, the last token again with the state updated in place.
+    if device.is_cpu() {
+        let st = s1.force_contiguous()?;
+        let o = candle_nn::gated_delta_net::gated_delta_net_in_place(
+            &on(&qkv.narrow(0, T - 1, 1)?),
+            &on(&ba.narrow(0, T - 1, 1)?),
+            &on(&z.narrow(0, T - 1, 1)?),
+            &on(&dt_bias),
+            &on(&a),
+            &on(&norm),
+            &st,
+            cfg,
+        )?;
+        close(&v(&o), &v(&o2), "out in place");
+        close(&v(&st), &want_state, "state in place");
+    }
     Ok(())
 }
 
@@ -161,12 +177,16 @@ fn gated_delta_net_cuda() -> Result<()> {
     run::<64, 5>(&Device::new_cuda(0)?)
 }
 
-/// The CPU rule's time for a prompt at Qwen4's shape: `cargo test --release -p candle-nn --test gated_delta_net -- --ignored --nocapture`.
+/// The CPU rule's time at Qwen4's shape for `GDN_T` tokens (512): `cargo test --release -p candle-nn --test gated_delta_net -- --ignored --nocapture`.
 #[test]
 #[ignore = "a timing"]
 fn gated_delta_net_cpu_time() -> Result<()> {
     let dev = &Device::Cpu;
-    let (t, hk, hv, d) = (512, 16, 32, 128);
+    let t = std::env::var("GDN_T")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(512);
+    let (hk, hv, d) = (16, 32, 128);
     let qkv = Tensor::randn(0f32, 1.0, (t, (2 * hk + hv) * d), dev)?;
     let ba = Tensor::randn(0f32, 1.0, (t, 2 * hv), dev)?;
     let z = Tensor::randn(0f32, 1.0, (t, hv * d), dev)?;
