@@ -94,3 +94,107 @@ fn fused_cpu() -> Result<()> {
 fn fused_cuda() -> Result<()> {
     run(&Device::new_cuda(0)?)
 }
+
+/// The gated attention ops against plain tensor arithmetic: per-head RMS norms, NeoX rotary on the first `rot` dims,
+/// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
+fn attention(device: &Device) -> Result<()> {
+    attention_of(device, 4, 2, 64, 16)?;
+    // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
+    attention_of(device, 16, 2, 256, 64)
+}
+
+fn attention_of(device: &Device, h: usize, hk: usize, d: usize, rot: usize) -> Result<()> {
+    use candle_nn::fused::{attention_gated, kv_write, qk_norm_rope, AttentionShape};
+    let shape = AttentionShape {
+        heads: h,
+        kv_heads: hk,
+        head_dim: d,
+        rot,
+    };
+    let (t, pos0, cap, eps, theta) = (3, 5, 16, 1e-6f32, 10_000f64);
+    let r = |s: &[usize]| Tensor::randn(0f32, 1.0, s, device);
+    let (qg, k, v) = (r(&[t, h * 2 * d])?, r(&[t, hk * d])?, r(&[t, hk, d])?);
+    let (qn, kn) = (r(&[d])?, r(&[d])?);
+    let inv: Vec<f32> = (0..rot / 2)
+        .map(|i| (1.0 / theta.powf((2 * i) as f64 / rot as f64)) as f32)
+        .collect();
+    let inv = Tensor::from_vec(inv.clone(), rot / 2, device)?;
+    let (q, kr) = qk_norm_rope(&qg, &k, &qn, &kn, &inv, shape, pos0, eps)?;
+
+    // The reference norms and rotation.
+    let norm = |x: &Tensor, w: &Tensor| -> Result<Tensor> {
+        x.broadcast_div(&(x.sqr()?.mean_keepdim(D::Minus1)? + eps as f64)?.sqrt()?)?
+            .broadcast_mul(w)
+    };
+    let rope = |x: &Tensor| -> Result<Tensor> {
+        // x (t, heads, d): pairs (i, i + rot/2) of the first rot dims at positions pos0 + t.
+        let pos = Tensor::arange(pos0 as u32, (pos0 + t) as u32, device)?.to_dtype(DType::F32)?;
+        let angle = pos
+            .unsqueeze(1)?
+            .broadcast_mul(&inv.unsqueeze(0)?)?
+            .unsqueeze(1)?; // (t, 1, rot/2)
+        let (c, s) = (angle.cos()?, angle.sin()?);
+        let a = x.narrow(2, 0, rot / 2)?;
+        let b = x.narrow(2, rot / 2, rot / 2)?;
+        let ra = (a.broadcast_mul(&c)? - b.broadcast_mul(&s)?)?;
+        let rb = (a.broadcast_mul(&s)? + b.broadcast_mul(&c)?)?;
+        Tensor::cat(&[&ra, &rb, &x.narrow(2, rot, d - rot)?], 2)
+    };
+    let q_want = rope(&norm(&qg.reshape((t, h, 2 * d))?.narrow(2, 0, d)?, &qn)?)?;
+    let k_want = rope(&norm(&k.reshape((t, hk, d))?, &kn)?)?;
+    close(&q, &q_want, "qk_norm_rope q")?;
+    close(&kr, &k_want, "qk_norm_rope k")?;
+
+    // A cache with pos0 earlier positions, then this step's rows written in.
+    let cache = Tensor::zeros((2, hk, cap, d), DType::F32, device)?;
+    let (old_k, old_v) = (r(&[pos0, hk, d])?, r(&[pos0, hk, d])?);
+    kv_write(&cache, &old_k, &old_v, 0)?;
+    kv_write(&cache, &kr, &v, pos0)?;
+    let all_k = Tensor::cat(&[&old_k, &kr], 0)?; // (pos0 + t, hk, d)
+    let all_v = Tensor::cat(&[&old_v, &v], 0)?;
+    close(
+        &cache.get(0)?.narrow(1, 0, pos0 + t)?,
+        &all_k.transpose(0, 1)?,
+        "kv_write keys",
+    )?;
+
+    let scale = 1.0 / (d as f32).sqrt();
+    let got = attention_gated(&q, &cache, &qg, pos0, scale)?;
+    let mut want = Vec::new();
+    for ti in 0..t {
+        let len = pos0 + ti + 1;
+        for head in 0..h {
+            let kvh = head / (h / hk);
+            let qr = q.get(ti)?.get(head)?; // (d)
+            let keys = all_k
+                .narrow(0, 0, len)?
+                .narrow(1, kvh, 1)?
+                .squeeze(1)?
+                .contiguous()?; // (len, d)
+            let vals = all_v
+                .narrow(0, 0, len)?
+                .narrow(1, kvh, 1)?
+                .squeeze(1)?
+                .contiguous()?;
+            let s = (keys.matmul(&qr.unsqueeze(1)?)?.squeeze(1)? * scale as f64)?;
+            let p = candle_nn::ops::softmax_last_dim(&s.unsqueeze(0)?)?; // (1, len)
+            let o = p.matmul(&vals)?.squeeze(0)?;
+            let g = qg.get(ti)?.narrow(0, head * 2 * d + d, d)?;
+            want.push((o * candle_nn::ops::sigmoid(&g)?)?);
+        }
+    }
+    let want = Tensor::stack(&want, 0)?.reshape((t, h * d))?;
+    close(&got, &want, "attention_gated")?;
+    Ok(())
+}
+
+#[test]
+fn attention_cpu() -> Result<()> {
+    attention(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn attention_cuda() -> Result<()> {
+    attention(&Device::new_cuda(0)?)
+}

@@ -150,3 +150,162 @@ extern "C" __global__ void add_gated_f32(const float *base, const float *y, cons
         out[at] = base[at] + y[at] * g;
     }
 }
+
+// Per-head RMS norms of queries and keys, then GPT-NeoX rotary embedding over each head's first `rot` dims (pairs i
+// and i + rot/2) at positions pos0 + t. qg is (T, H, 2D), each head's query then its gate; k is (T, Hk, D). Writes q
+// (T, H, D) and k_out (T, Hk, D). One block of D threads per (token, head), queries' heads first.
+extern "C" __global__ void qk_norm_rope_f32(const float *qg, const float *k, const float *q_norm, const float *k_norm,
+                                            const float *inv_freq, float *q, float *k_out, int T, int H, int Hk, int D,
+                                            int rot, int pos0, float eps) {
+    const int b = blockIdx.x;
+    const int j = threadIdx.x;
+    const bool is_q = b < T * H;
+    const int t = is_q ? b / H : (b - T * H) / Hk;
+    const int head = is_q ? b % H : (b - T * H) % Hk;
+    const float x = is_q ? qg[((size_t)t * H + head) * 2 * D + j] : k[((size_t)t * Hk + head) * D + j];
+    __shared__ float red[32];
+    __shared__ float y[1024];
+    float sq = x * x;
+    for (int o = 16; o > 0; o >>= 1) {
+        sq += __shfl_xor_sync(0xffffffff, sq, o);
+    }
+    if (j % 32 == 0) {
+        red[j / 32] = sq;
+    }
+    __syncthreads();
+    if (j < 32) {
+        float s = j < D / 32 ? red[j] : 0.f;
+        for (int o = 16; o > 0; o >>= 1) {
+            s += __shfl_xor_sync(0xffffffff, s, o);
+        }
+        if (j == 0) {
+            red[0] = s;
+        }
+    }
+    __syncthreads();
+    const float w = is_q ? q_norm[j] : k_norm[j];
+    y[j] = x * rsqrtf(red[0] / D + eps) * w;
+    __syncthreads();
+    float out = y[j];
+    const int half = rot / 2;
+    if (j < rot) {
+        const int i = j < half ? j : j - half;
+        const float angle = (float)(pos0 + t) * inv_freq[i];
+        const float c = cosf(angle), s = sinf(angle);
+        out = j < half ? y[j] * c - y[j + half] * s : y[j - half] * s + y[j] * c;
+    }
+    if (is_q) {
+        q[((size_t)t * H + head) * D + j] = out;
+    } else {
+        k_out[((size_t)t * Hk + head) * D + j] = out;
+    }
+}
+
+// Writes the rows k_new and v_new (T, Hk, D) at positions pos0.. of the cache (2, Hk, cap, D): keys, then values.
+extern "C" __global__ void kv_write_f32(float *cache, const float *k_new, const float *v_new, int T, int Hk, int D,
+                                        int cap, int pos0) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t n = (size_t)T * Hk * D;
+    if (i >= 2 * n) {
+        return;
+    }
+    const int which = i >= n;
+    const size_t r = i - which * n;
+    const int t = r / ((size_t)Hk * D);
+    const int h = (r / D) % Hk;
+    const int d = r % D;
+    const float v = which ? v_new[r] : k_new[r];
+    cache[(((size_t)which * Hk + h) * cap + pos0 + t) * D + d] = v;
+}
+
+// Causal attention of queries q (T, H, D) over the cache (2, Hk, cap, D): token t sees positions 0 ..= pos0 + t; query
+// head h reads key and value head h / (H / Hk). The output is multiplied by sigmoid of the head's gate (qg's second D
+// of each head) and written (T, H * D). One block of 8 warps per (token, head); each warp takes every eighth key with an
+// online softmax, and the warps are merged at the end. D is 32 * DPL.
+template <int DPL>
+__device__ void attention_gated(const float *q, const float *cache, const float *qg, float *out, int T, int H, int Hk,
+                                int cap, int pos0, float scale) {
+    constexpr int D = 32 * DPL;
+    constexpr int WARPS = 8;
+    const int t = blockIdx.x / H;
+    const int h = blockIdx.x % H;
+    const int hk = h / (H / Hk);
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const float *qr = q + ((size_t)t * H + h) * D;
+    float qv[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) {
+        qv[i] = qr[i * 32 + lane];
+    }
+    const float *keys = cache + (size_t)hk * cap * D;
+    const float *values = cache + ((size_t)Hk + hk) * cap * D;
+    const int len = pos0 + t + 1;
+    float m = -INFINITY, l = 0.f;
+    float acc[DPL];
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) {
+        acc[i] = 0.f;
+    }
+    for (int j = warp; j < len; j += WARPS) {
+        const float *kr = keys + (size_t)j * D;
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) {
+            dot += qv[i] * kr[i * 32 + lane];
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            dot += __shfl_xor_sync(0xffffffff, dot, o);
+        }
+        const float s = dot * scale;
+        const float nm = fmaxf(m, s);
+        const float old = expf(m - nm);
+        const float p = expf(s - nm);
+        const float *vr = values + (size_t)j * D;
+#pragma unroll
+        for (int i = 0; i < DPL; ++i) {
+            acc[i] = acc[i] * old + p * vr[i * 32 + lane];
+        }
+        l = l * old + p;
+        m = nm;
+    }
+    __shared__ float wm[WARPS], wl[WARPS];
+    __shared__ float wacc[WARPS][D];
+    if (lane == 0) {
+        wm[warp] = m;
+        wl[warp] = l;
+    }
+#pragma unroll
+    for (int i = 0; i < DPL; ++i) {
+        wacc[warp][i * 32 + lane] = acc[i];
+    }
+    __syncthreads();
+    float M = -INFINITY;
+    for (int w = 0; w < WARPS; ++w) {
+        M = fmaxf(M, wm[w]);
+    }
+    float L = 0.f;
+    for (int w = 0; w < WARPS; ++w) {
+        L += wm[w] == -INFINITY ? 0.f : wl[w] * expf(wm[w] - M);
+    }
+    const float *gate = qg + ((size_t)t * H + h) * 2 * D + D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float o = 0.f;
+        for (int w = 0; w < WARPS; ++w) {
+            o += wm[w] == -INFINITY ? 0.f : wacc[w][d] * expf(wm[w] - M);
+        }
+        const float g = gate[d];
+        out[((size_t)t * H + h) * D + d] = o / L / (1.f + expf(-g));
+    }
+}
+
+#define ATTN_KERNEL(DPL)                                                                                               \
+    extern "C" __global__ void attention_gated_f32_d##DPL(const float *q, const float *cache, const float *qg,         \
+                                                           float *out, int T, int H, int Hk, int cap, int pos0,        \
+                                                           float scale) {                                              \
+        attention_gated<DPL>(q, cache, qg, out, T, H, Hk, cap, pos0, scale);                                           \
+    }
+
+ATTN_KERNEL(2)
+ATTN_KERNEL(4)
+ATTN_KERNEL(8)

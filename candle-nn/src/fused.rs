@@ -645,3 +645,514 @@ impl candle::CustomOp3 for AddGated {
         ))
     }
 }
+
+/// The shapes and constants of a gated attention layer's fused ops: `heads` query heads and `kv_heads` key/value heads
+/// of `head_dim`, rotary over the first `rot` dims of each.
+#[derive(Debug, Clone, Copy)]
+pub struct AttentionShape {
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub rot: usize,
+}
+
+/// Per-head RMS norms (weights `q_norm`, `k_norm` `(head_dim,)`, `eps`) of the queries in `qg` `(T, heads * 2 *
+/// head_dim)` (each head's query, then its gate) and of `k` `(T, kv_heads * head_dim)`, then GPT-NeoX rotary embedding
+/// over each head's first `rot` dims at positions `pos0..` with the inverse frequencies `inv_freq` `(rot / 2,)`.
+/// Returns `q` `(T, heads, head_dim)` and `k` `(T, kv_heads, head_dim)`.
+#[allow(clippy::too_many_arguments)]
+pub fn qk_norm_rope(
+    qg: &Tensor,
+    k: &Tensor,
+    q_norm: &Tensor,
+    k_norm: &Tensor,
+    inv_freq: &Tensor,
+    shape: AttentionShape,
+    pos0: usize,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let AttentionShape {
+        heads,
+        kv_heads,
+        head_dim: d,
+        rot,
+    } = shape;
+    let (t, w) = qg.dims2()?;
+    if w != heads * 2 * d
+        || k.dims2()? != (t, kv_heads * d)
+        || rot > d
+        || rot % 2 != 0
+        || d > 1024
+        || d % 32 != 0
+    {
+        candle::bail!(
+            "qk_norm_rope: qg {:?} and k {:?} do not fit {shape:?}",
+            qg.shape(),
+            k.shape()
+        )
+    }
+    if q_norm.dims1()? != d || k_norm.dims1()? != d || inv_freq.dims1()? != rot / 2 {
+        candle::bail!("qk_norm_rope: norm weights or frequencies have the wrong shape")
+    }
+    let op = QkNormRope {
+        shape,
+        t,
+        pos0,
+        eps,
+        q_norm: q_norm.contiguous()?,
+        k_norm: k_norm.contiguous()?,
+        inv_freq: inv_freq.contiguous()?,
+    };
+    let both = qg.contiguous()?.apply_op2_no_bwd(&k.contiguous()?, &op)?;
+    let q = both.narrow(0, 0, t * heads * d)?.reshape((t, heads, d))?;
+    let k = both
+        .narrow(0, t * heads * d, t * kv_heads * d)?
+        .reshape((t, kv_heads, d))?;
+    Ok((q, k))
+}
+
+struct QkNormRope {
+    shape: AttentionShape,
+    t: usize,
+    pos0: usize,
+    eps: f32,
+    q_norm: Tensor,
+    k_norm: Tensor,
+    inv_freq: Tensor,
+}
+
+impl candle::CustomOp2 for QkNormRope {
+    fn name(&self) -> &'static str {
+        "qk-norm-rope"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        let (qg, k) = (cpu(s1, l1, "qk_norm_rope")?, cpu(s2, l2, "qk_norm_rope")?);
+        let AttentionShape {
+            heads,
+            kv_heads,
+            head_dim: d,
+            rot,
+        } = self.shape;
+        let (qn, kn, inv) = (
+            self.q_norm.to_vec1::<f32>()?,
+            self.k_norm.to_vec1::<f32>()?,
+            self.inv_freq.to_vec1::<f32>()?,
+        );
+        let t = self.t;
+        let mut out = vec![0f32; t * (heads + kv_heads) * d];
+        let half = rot / 2;
+        let one = |x: &[f32], w: &[f32], pos: usize, dst: &mut [f32]| {
+            let inv_rms = 1.0 / (x.iter().map(|v| v * v).sum::<f32>() / d as f32 + self.eps).sqrt();
+            let y: Vec<f32> = x.iter().zip(w).map(|(x, w)| x * inv_rms * w).collect();
+            dst.copy_from_slice(&y);
+            for i in 0..half {
+                let angle = pos as f32 * inv[i];
+                let (s, c) = angle.sin_cos();
+                dst[i] = y[i] * c - y[i + half] * s;
+                dst[i + half] = y[i] * s + y[i + half] * c;
+            }
+        };
+        let (qo, ko) = out.split_at_mut(t * heads * d);
+        for ti in 0..t {
+            for h in 0..heads {
+                let x = &qg[(ti * heads + h) * 2 * d..(ti * heads + h) * 2 * d + d];
+                one(
+                    x,
+                    &qn,
+                    self.pos0 + ti,
+                    &mut qo[(ti * heads + h) * d..(ti * heads + h + 1) * d],
+                );
+            }
+            for h in 0..kv_heads {
+                let x = &k[(ti * kv_heads + h) * d..(ti * kv_heads + h + 1) * d];
+                one(
+                    x,
+                    &kn,
+                    self.pos0 + ti,
+                    &mut ko[(ti * kv_heads + h) * d..(ti * kv_heads + h + 1) * d],
+                );
+            }
+        }
+        let n = out.len();
+        Ok((CpuStorage::F32(out), Shape::from(n)))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let AttentionShape {
+            heads,
+            kv_heads,
+            head_dim: d,
+            rot,
+        } = self.shape;
+        let t = self.t;
+        let dev = s1.device.clone();
+        let (qg, k) = (
+            gpu::view(s1, l1, "qk_norm_rope")?,
+            gpu::view(s2, l2, "qk_norm_rope")?,
+        );
+        let (qn_s, qn_l) = self.q_norm.storage_and_layout();
+        let (kn_s, kn_l) = self.k_norm.storage_and_layout();
+        let (if_s, if_l) = self.inv_freq.storage_and_layout();
+        let (qn, kn, inv) = (
+            gpu::held(&qn_s, qn_l, "qk_norm_rope")?,
+            gpu::held(&kn_s, kn_l, "qk_norm_rope")?,
+            gpu::held(&if_s, if_l, "qk_norm_rope")?,
+        );
+        let n = t * (heads + kv_heads) * d;
+        // SAFETY: the kernel writes every query and key element.
+        let dst = unsafe { dev.alloc::<f32>(n)? };
+        let (qo, ko) = (dst.slice(0..t * heads * d), dst.slice(t * heads * d..n));
+        let func = dev.get_or_load_func("qk_norm_rope_f32", &kernels::FUSED)?;
+        let (t_i, h_i, hk_i, d_i, r_i, p_i) = (
+            t as i32,
+            heads as i32,
+            kv_heads as i32,
+            d as i32,
+            rot as i32,
+            self.pos0 as i32,
+        );
+        let mut b = func.builder();
+        b.arg(&qg);
+        b.arg(&k);
+        b.arg(&qn);
+        b.arg(&kn);
+        b.arg(&inv);
+        b.arg(&qo);
+        b.arg(&ko);
+        b.arg(&t_i);
+        b.arg(&h_i);
+        b.arg(&hk_i);
+        b.arg(&d_i);
+        b.arg(&r_i);
+        b.arg(&p_i);
+        b.arg(&self.eps);
+        let cfg = LaunchConfig {
+            grid_dim: ((t * (heads + kv_heads)) as u32, 1, 1),
+            block_dim: (d as u32, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; sizes from the checked shapes.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(dst, dev),
+            Shape::from(n),
+        ))
+    }
+}
+
+/// Writes keys `k` and values `v` `(T, kv_heads, head_dim)` at positions `pos0..` of `cache` `(2, kv_heads, cap,
+/// head_dim)` (keys, then values), in place.
+pub fn kv_write(cache: &Tensor, k: &Tensor, v: &Tensor, pos0: usize) -> Result<()> {
+    let (two, hk, cap, d) = cache.dims4()?;
+    let (t, khk, kd) = k.dims3()?;
+    if two != 2
+        || (khk, kd) != (hk, d)
+        || v.dims3()? != (t, hk, d)
+        || pos0 + t > cap
+        || !cache.is_contiguous()
+    {
+        candle::bail!(
+            "kv_write: {t} rows at {pos0} of a cache {:?} (contiguous: {})",
+            cache.shape(),
+            cache.is_contiguous()
+        )
+    }
+    cache.inplace_op3(
+        &k.contiguous()?,
+        &v.contiguous()?,
+        &KvWrite {
+            t,
+            hk,
+            d,
+            cap,
+            pos0,
+        },
+    )
+}
+
+struct KvWrite {
+    t: usize,
+    hk: usize,
+    d: usize,
+    cap: usize,
+    pos0: usize,
+}
+
+impl candle::InplaceOp3 for KvWrite {
+    fn name(&self) -> &'static str {
+        "kv-write"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &mut CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        let (k, v) = (
+            cpu(s2, l2, "kv_write")?.to_vec(),
+            cpu(s3, l3, "kv_write")?.to_vec(),
+        );
+        let KvWrite {
+            t,
+            hk,
+            d,
+            cap,
+            pos0,
+        } = *self;
+        let (CpuStorage::F32(cache), Some((o, _))) = (s1, l1.contiguous_offsets()) else {
+            candle::bail!("kv_write: the cache must be contiguous f32")
+        };
+        for (which, rows) in [k, v].iter().enumerate() {
+            for ti in 0..t {
+                for h in 0..hk {
+                    let at = o + ((which * hk + h) * cap + pos0 + ti) * d;
+                    cache[at..at + d]
+                        .copy_from_slice(&rows[(ti * hk + h) * d..(ti * hk + h + 1) * d]);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &mut candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+        s3: &candle::CudaStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        use candle::cuda_backend::cudarc::driver::PushKernelArg;
+        use candle::cuda_backend::{kernels, WrapErr};
+        let KvWrite {
+            t,
+            hk,
+            d,
+            cap,
+            pos0,
+        } = *self;
+        let dev = s1.device.clone();
+        let (k, v) = (
+            gpu::view(s2, l2, "kv_write")?,
+            gpu::view(s3, l3, "kv_write")?,
+        );
+        let Some((o1, o2)) = l1.contiguous_offsets() else {
+            candle::bail!("kv_write: the cache must be contiguous")
+        };
+        let mut cache = s1.as_cuda_slice_mut::<f32>()?.slice_mut(o1..o2);
+        let func = dev.get_or_load_func("kv_write_f32", &kernels::FUSED)?;
+        let (t_i, hk_i, d_i, c_i, p_i) = (t as i32, hk as i32, d as i32, cap as i32, pos0 as i32);
+        let mut b = func.builder();
+        b.arg(&mut cache);
+        b.arg(&k);
+        b.arg(&v);
+        b.arg(&t_i);
+        b.arg(&hk_i);
+        b.arg(&d_i);
+        b.arg(&c_i);
+        b.arg(&p_i);
+        // SAFETY: ffi; the rows written are within the checked cache.
+        unsafe { b.launch(gpu::grid(2 * t * hk * d)) }.w()?;
+        Ok(())
+    }
+}
+
+/// Causal attention of `q` `(T, heads, head_dim)` over `cache` `(2, kv_heads, cap, head_dim)`, whose first `pos0 + T`
+/// positions are filled: token `t` sees positions up to `pos0 + t`, and query head `h` reads key and value head
+/// `h / (heads / kv_heads)`. Scores are scaled by `scale`; each head's output is multiplied by sigmoid of its gate, the
+/// second half of the head's `2 * head_dim` in `qg`. Returns `(T, heads * head_dim)`.
+pub fn attention_gated(
+    q: &Tensor,
+    cache: &Tensor,
+    qg: &Tensor,
+    pos0: usize,
+    scale: f32,
+) -> Result<Tensor> {
+    let (t, heads, d) = q.dims3()?;
+    let (two, hk, cap, cd) = cache.dims4()?;
+    if two != 2
+        || cd != d
+        || hk == 0
+        || heads % hk != 0
+        || pos0 + t > cap
+        || qg.dims2()? != (t, heads * 2 * d)
+    {
+        candle::bail!(
+            "attention_gated: q {:?}, cache {:?} and qg {:?} do not fit at {pos0}",
+            q.shape(),
+            cache.shape(),
+            qg.shape()
+        )
+    }
+    let op = AttentionGated {
+        t,
+        heads,
+        hk,
+        d,
+        cap,
+        pos0,
+        scale,
+    };
+    q.contiguous()?
+        .apply_op3_no_bwd(&cache.contiguous()?, &qg.contiguous()?, &op)
+}
+
+struct AttentionGated {
+    t: usize,
+    heads: usize,
+    hk: usize,
+    d: usize,
+    cap: usize,
+    pos0: usize,
+    scale: f32,
+}
+
+impl candle::CustomOp3 for AttentionGated {
+    fn name(&self) -> &'static str {
+        "attention-gated"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+        s3: &CpuStorage,
+        l3: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        let (q, cache, qg) = (
+            cpu(s1, l1, "attention_gated")?,
+            cpu(s2, l2, "attention_gated")?,
+            cpu(s3, l3, "attention_gated")?,
+        );
+        let AttentionGated {
+            t,
+            heads,
+            hk,
+            d,
+            cap,
+            pos0,
+            scale,
+        } = *self;
+        let group = heads / hk;
+        let mut out = vec![0f32; t * heads * d];
+        let mut scores = Vec::new();
+        for ti in 0..t {
+            let len = pos0 + ti + 1;
+            for h in 0..heads {
+                let kvh = h / group;
+                let qr = &q[(ti * heads + h) * d..(ti * heads + h + 1) * d];
+                scores.clear();
+                for j in 0..len {
+                    let kr = &cache[(kvh * cap + j) * d..(kvh * cap + j + 1) * d];
+                    scores.push(qr.iter().zip(kr).map(|(a, b)| a * b).sum::<f32>() * scale);
+                }
+                let m = scores.iter().cloned().fold(f32::NEG_INFINITY, f32::max);
+                let mut l = 0f32;
+                for s in scores.iter_mut() {
+                    *s = (*s - m).exp();
+                    l += *s;
+                }
+                let o = &mut out[(ti * heads + h) * d..(ti * heads + h + 1) * d];
+                for (j, p) in scores.iter().enumerate() {
+                    let vr = &cache[((hk + kvh) * cap + j) * d..((hk + kvh) * cap + j + 1) * d];
+                    for (o, v) in o.iter_mut().zip(vr) {
+                        *o += p * v;
+                    }
+                }
+                let gate = &qg[(ti * heads + h) * 2 * d + d..(ti * heads + h + 1) * 2 * d];
+                for (o, g) in o.iter_mut().zip(gate) {
+                    *o = *o / l * sigmoid(*g);
+                }
+            }
+        }
+        Ok((CpuStorage::F32(out), Shape::from((t, heads * d))))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+        s3: &candle::CudaStorage,
+        l3: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let AttentionGated {
+            t,
+            heads,
+            hk,
+            d,
+            cap,
+            pos0,
+            scale,
+        } = *self;
+        let kernel = match d {
+            64 => "attention_gated_f32_d2",
+            128 => "attention_gated_f32_d4",
+            256 => "attention_gated_f32_d8",
+            _ => candle::bail!("attention_gated: no CUDA kernel for heads of {d}"),
+        };
+        let dev = s1.device.clone();
+        let (q, cache, qg) = (
+            gpu::view(s1, l1, "attention_gated")?,
+            gpu::view(s2, l2, "attention_gated")?,
+            gpu::view(s3, l3, "attention_gated")?,
+        );
+        // SAFETY: the kernel writes every element.
+        let out = unsafe { dev.alloc::<f32>(t * heads * d)? };
+        let func = dev.get_or_load_func(kernel, &kernels::FUSED)?;
+        let (t_i, h_i, hk_i, c_i, p_i) =
+            (t as i32, heads as i32, hk as i32, cap as i32, pos0 as i32);
+        let mut b = func.builder();
+        b.arg(&q);
+        b.arg(&cache);
+        b.arg(&qg);
+        b.arg(&out);
+        b.arg(&t_i);
+        b.arg(&h_i);
+        b.arg(&hk_i);
+        b.arg(&c_i);
+        b.arg(&p_i);
+        b.arg(&scale);
+        let cfg = LaunchConfig {
+            grid_dim: ((t * heads) as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; sizes from the checked shapes.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(out, dev),
+            Shape::from((t, heads * d)),
+        ))
+    }
+}
