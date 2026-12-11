@@ -919,6 +919,93 @@ impl QTensor {
         self.storage.data()
     }
 
+    /// A mixture of experts' product for many tokens on a CUDA GPU by MMQ (the int8 tensor-core GEMM llama.cpp runs a
+    /// prompt's experts with): `self` is `(experts, n, k)`, `x` `(T, k)` (each token's row, for all its choices) or
+    /// `(T * topk, k)` (a row per choice), `ids` `(T, topk)`. Returns `(T, topk, n)` f32, as
+    /// [`Self::indexed_moe_forward`]; `None` where the weights are not on a CUDA GPU or their dtype has no kernel.
+    pub fn moe_mmq_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Option<Tensor>> {
+        #[cfg(feature = "cuda")]
+        {
+            let QStorage::Cuda(q) = &self.storage else {
+                return Ok(None);
+            };
+            if !fast_mmq::moe_supports(self.dtype()) {
+                return Ok(None);
+            }
+            let (experts, n, k) = self.shape.dims3()?;
+            let (t, topk) = ids.dims2()?;
+            let (rows, xk) = x.dims2()?;
+            let per_choice = match rows {
+                r if r == t => false,
+                r if r == t * topk => true,
+                _ => crate::bail!(
+                    "moe_mmq_forward: x {:?} for ids {:?}",
+                    x.shape(),
+                    ids.shape()
+                ),
+            };
+            if xk != k {
+                crate::bail!(
+                    "moe_mmq_forward: x {:?} for experts {:?}",
+                    x.shape(),
+                    self.shape
+                )
+            }
+            // The pairs in expert order, each expert's in their own order.
+            let ids_host = ids
+                .to_dtype(crate::DType::U32)?
+                .flatten_all()?
+                .to_vec1::<u32>()?;
+            let mut bounds = vec![0i32; experts + 1];
+            for &e in &ids_host {
+                if e as usize >= experts {
+                    crate::bail!("moe_mmq_forward: expert {e} of {experts}")
+                }
+                bounds[e as usize + 1] += 1;
+            }
+            let ncols_max = bounds.iter().copied().max().unwrap_or(0) as usize;
+            for e in 0..experts {
+                bounds[e + 1] += bounds[e];
+            }
+            let mut cursor: Vec<i32> = bounds[..experts].to_vec();
+            let (mut src, mut dst) = (vec![0i32; t * topk], vec![0i32; t * topk]);
+            for (pair, &e) in ids_host.iter().enumerate() {
+                let at = cursor[e as usize] as usize;
+                cursor[e as usize] += 1;
+                dst[at] = pair as i32;
+                src[at] = if per_choice { pair } else { pair / topk } as i32;
+            }
+            let x = x.to_dtype(crate::DType::F32)?.contiguous()?;
+            let (xs, xl) = x.storage_and_layout();
+            let crate::Storage::Cuda(xs) = &*xs else {
+                crate::bail!("moe_mmq_forward: x is not on the GPU")
+            };
+            let out = fast_mmq::moe_fwd(
+                q,
+                (experts, n, k),
+                xs,
+                xl,
+                &src,
+                &dst,
+                &bounds,
+                ncols_max,
+                t * topk,
+            )?;
+            let out = Tensor::from_storage(
+                crate::Storage::Cuda(out),
+                (t, topk, n),
+                crate::op::BackpropOp::none(),
+                false,
+            );
+            Ok(Some(out))
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (x, ids);
+            Ok(None)
+        }
+    }
+
     /// Whether [`Self::moe_swiglu_cpu`] has its expert-major kernel for a prompt's tokens with experts of these dtypes
     /// on this CPU (K-quants, gate's and up's alike, on x86 with AVX-512 VNNI). Without it a prompt's tokens go
     /// through the vec-dot kernels, an expert's rows read for each.
@@ -1070,6 +1157,18 @@ impl QTensor {
     }
 
     pub fn indexed_moe_forward(&self, x: &Tensor, ids: &Tensor) -> Result<Tensor> {
+        // The CUDA kernels read their inputs' storage from its start: a view (an offset, or strides) gets a buffer of
+        // its own first.
+        let own = |t: &Tensor| {
+            if !matches!(self.storage, QStorage::Cuda(_))
+                || (t.is_contiguous() && t.layout().start_offset() == 0)
+            {
+                Ok(t.clone())
+            } else {
+                t.force_contiguous()
+            }
+        };
+        let (x, ids) = (&own(x)?, &own(ids)?);
         match &self.storage {
             QStorage::Cuda(s) => match (&*x.storage(), &*ids.storage()) {
                 (Storage::Cuda(x_storage), Storage::Cuda(ids_storage)) => {

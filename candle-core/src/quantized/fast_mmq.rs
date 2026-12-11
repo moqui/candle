@@ -398,3 +398,153 @@ pub fn try_fwd(
         Ok(Some((cast_storage, out_shape.into())))
     }
 }
+
+fn mmq_id_launcher(dtype: GgmlDType) -> Option<MmqIdLauncher> {
+    use candle_kernels::ffi;
+    let f: MmqIdLauncher = match dtype {
+        GgmlDType::Q4_0 => ffi::launch_mmq_gguf_id_q4_0,
+        GgmlDType::Q4_1 => ffi::launch_mmq_gguf_id_q4_1,
+        GgmlDType::Q5_0 => ffi::launch_mmq_gguf_id_q5_0,
+        GgmlDType::Q5_1 => ffi::launch_mmq_gguf_id_q5_1,
+        GgmlDType::Q8_0 => ffi::launch_mmq_gguf_id_q8_0,
+        GgmlDType::Q2K => ffi::launch_mmq_gguf_id_q2_k,
+        GgmlDType::Q3K => ffi::launch_mmq_gguf_id_q3_k,
+        GgmlDType::Q4K => ffi::launch_mmq_gguf_id_q4_k,
+        GgmlDType::Q5K => ffi::launch_mmq_gguf_id_q5_k,
+        GgmlDType::Q6K => ffi::launch_mmq_gguf_id_q6_k,
+        _ => return None,
+    };
+    Some(f)
+}
+
+type MmqIdLauncher = unsafe extern "C" fn(
+    tmp_fixup: *mut std::ffi::c_void,
+    x: *const std::ffi::c_void,
+    y: *const std::ffi::c_void,
+    ids_dst: *const i32,
+    expert_bounds: *const i32,
+    dst: *mut std::ffi::c_void,
+    ncols_x: i64,
+    nrows_x: i64,
+    ncols_dst: i64,
+    stride_row_x: i64,
+    stride_col_dst: i64,
+    n_experts: i64,
+    stride_channel_x: i64,
+    ncols_max: i64,
+    cc: i32,
+    nsm: i32,
+    smpbo: i64,
+    warp_size: i32,
+    stream: *mut std::ffi::c_void,
+);
+
+/// Whether [`moe_fwd`] has a kernel for experts of `dtype`.
+pub fn moe_supports(dtype: GgmlDType) -> bool {
+    supports(dtype)
+}
+
+/// A mixture of experts' product by MMQ, llama.cpp's int8 tensor-core GEMM for a prompt's experts (its
+/// `mul_mat_id`): `qstorage` is `(n_experts, n, k)`, `x` f32 rows `(rows, k)` (contiguous). The `ids_src1.len()`
+/// (token, choice) pairs are given in expert order: pair `j` reads input row `ids_src1[j]` and writes output row
+/// `ids_dst[j]`, and expert `e`'s pairs are `expert_bounds[e]..expert_bounds[e + 1]`, at most `ncols_max` of them.
+/// Returns the output `(out_rows, n)` f32, every row written by one pair.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_fwd(
+    qstorage: &QCudaStorage,
+    (n_experts, n, k): (usize, usize, usize),
+    x: &CudaStorage,
+    x_l: &crate::Layout,
+    ids_src1: &[i32],
+    ids_dst: &[i32],
+    expert_bounds: &[i32],
+    ncols_max: usize,
+    out_rows: usize,
+) -> Result<CudaStorage> {
+    let w_dtype = qstorage.dtype();
+    let Some(launcher) = mmq_id_launcher(w_dtype) else {
+        crate::bail!("moe mmq: no kernel for {w_dtype:?}")
+    };
+    let qk = qk_for(w_dtype);
+    if k % qk != 0 || expert_bounds.len() != n_experts + 1 || ids_src1.len() != ids_dst.len() {
+        crate::bail!("moe mmq: k {k} or the index arrays do not fit")
+    }
+    let (Some((o1, o2)), DType::F32) = (x_l.contiguous_offsets(), x.dtype()) else {
+        crate::bail!("moe mmq: the input must be contiguous f32")
+    };
+    if (o2 - o1) % k != 0 {
+        crate::bail!("moe mmq: the input is not rows of {k}")
+    }
+    let pairs = ids_src1.len();
+    let dev = qstorage.device();
+    let stream = dev.cuda_stream();
+    let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
+    let x_slice = x.as_cuda_slice::<f32>()?.slice(o1..o2);
+    let x_ptr = x_slice.device_ptr(&stream).0 as *const std::ffi::c_void;
+
+    // The index arrays; ids_dst padded by a tile, which the kernel may read past the last pair.
+    let ids_src1 = dev.clone_htod(ids_src1)?;
+    let mut padded = ids_dst.to_vec();
+    padded.resize(pairs + 128, 0);
+    let ids_dst = dev.clone_htod(&padded)?;
+    let bounds = dev.clone_htod(expert_bounds)?;
+
+    let k_padded = pad(pad(k, MATRIX_ROW_PADDING), 4 * QK8_1);
+    let blocks_per_row = k_padded / (4 * QK8_1);
+    let workspace_bytes = (pairs + 128) * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE;
+    let (scratch_ptr, _workspace_guard) = workspace_ensure(&MMQ_WORKSPACE, dev, workspace_bytes)?;
+    let scratch_ptr = scratch_ptr as *mut std::ffi::c_void;
+    const MMQ_X_MAX: usize = 128;
+    const MMQ_Y_MAX: usize = 128;
+    const MAX_SMS: usize = 256;
+    let fixup_bytes = MAX_SMS * MMQ_X_MAX * MMQ_Y_MAX * std::mem::size_of::<f32>();
+    let (fixup_ptr, _fixup_guard) = workspace_ensure(&FIXUP_WORKSPACE, dev, fixup_bytes)?;
+
+    let weight_ptr = qstorage.device_ptr()? as *const std::ffi::c_void;
+    let di = get_device_info(dev);
+    // SAFETY: every row of the output is written by the one pair that maps to it.
+    let out = unsafe { dev.alloc::<f32>(out_rows * n)? };
+    let out_ptr = out.device_ptr(&stream).0 as *mut std::ffi::c_void;
+    // SAFETY: ffi; the sizes are checked above, the workspaces hold the gathered rows and a tile's padding, and the
+    // index arrays outlive the launches (freed after them on the stream).
+    unsafe {
+        let quantize = quantize_launcher(ds_layout_for(w_dtype));
+        quantize(
+            x_ptr,
+            ids_src1.device_ptr(&stream).0 as *const i32,
+            scratch_ptr,
+            0,
+            k as i64,
+            k as i64,
+            0,
+            0,
+            k_padded as i64,
+            pairs as i64,
+            1,
+            1,
+            stream_ptr,
+        );
+        launcher(
+            fixup_ptr as *mut std::ffi::c_void,
+            weight_ptr,
+            scratch_ptr as *const std::ffi::c_void,
+            ids_dst.device_ptr(&stream).0 as *const i32,
+            bounds.device_ptr(&stream).0 as *const i32,
+            out_ptr,
+            k as i64,
+            n as i64,
+            pairs as i64,
+            (k / qk) as i64,
+            n as i64,
+            n_experts as i64,
+            (n * k / qk) as i64,
+            ncols_max as i64,
+            di.cc,
+            di.nsm,
+            di.smpbo,
+            di.warp_size,
+            stream_ptr,
+        );
+    }
+    Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+}

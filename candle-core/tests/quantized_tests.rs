@@ -2019,3 +2019,61 @@ fn packed_matmul_with_a_partial_tile() -> Result<()> {
     }
     Ok(())
 }
+
+/// The MMQ mixture-of-experts product (a prompt's, on a CUDA GPU) gives what the indexed product gives, for an input
+/// row shared by a token's choices and for a row per choice.
+#[cfg(feature = "cuda")]
+#[test]
+fn moe_mmq_forward_cuda() -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    let (experts, n, t, topk) = (16, 256, 40, 4);
+    // Rows of 512 values, and of 256 (less than the rows' padding to 512 of the quantized input).
+    for (dtype, k) in [
+        (GgmlDType::Q4K, 512),
+        (GgmlDType::Q5K, 512),
+        (GgmlDType::Q6K, 512),
+        (GgmlDType::Q8_0, 512),
+        (GgmlDType::Q4K, 256),
+        (GgmlDType::Q8_0, 256),
+    ] {
+        let w = Tensor::randn(0f32, 1.0, (experts * n, k), &Device::Cpu)?;
+        let rows = quantized::QTensor::quantize(&w, dtype)?;
+        let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
+        let q = quantized::QTensor::new(storage, (experts, n, k))?;
+        let q_cpu = quantized::QTensor::new(
+            quantized::QStorage::from_data(rows.data()?, &Device::Cpu, dtype)?,
+            (experts, n, k),
+        )?;
+        let ids: Vec<u32> = (0..t * topk)
+            .map(|i| ((i * 7 + i / topk) % experts) as u32)
+            .collect();
+        let ids = Tensor::from_vec(ids, (t, topk), dev)?;
+        for per_choice in [false, true] {
+            let rows = if per_choice { t * topk } else { t };
+            let x = Tensor::randn(0f32, 1.0, (rows, k), dev)?;
+            let got = q
+                .moe_mmq_forward(&x, &ids)?
+                .expect("a kernel for the dtype");
+            let x3 = if per_choice {
+                x.reshape((t, topk, k))?
+            } else {
+                x.unsqueeze(1)?
+            };
+            // The reference on the CPU, whose indexed product the CPU tests check.
+            let want = q_cpu
+                .indexed_moe_forward(&x3.to_device(&Device::Cpu)?, &ids.to_device(&Device::Cpu)?)?
+                .to_device(dev)?;
+            let err = (&got - &want)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
+            let scale = want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+            assert!(
+                err < 0.02 * scale,
+                "{dtype:?} per choice {per_choice}: {err} of {scale}"
+            );
+        }
+    }
+    Ok(())
+}
