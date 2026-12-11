@@ -399,43 +399,39 @@ pub fn try_fwd(
     }
 }
 
-fn mmq_id_launcher(dtype: GgmlDType) -> Option<MmqIdLauncher> {
+fn mmq_moe_launcher(dtype: GgmlDType) -> Option<MmqMoeLauncher> {
     use candle_kernels::ffi;
-    let f: MmqIdLauncher = match dtype {
-        GgmlDType::Q4_0 => ffi::launch_mmq_gguf_id_q4_0,
-        GgmlDType::Q4_1 => ffi::launch_mmq_gguf_id_q4_1,
-        GgmlDType::Q5_0 => ffi::launch_mmq_gguf_id_q5_0,
-        GgmlDType::Q5_1 => ffi::launch_mmq_gguf_id_q5_1,
-        GgmlDType::Q8_0 => ffi::launch_mmq_gguf_id_q8_0,
-        GgmlDType::Q2K => ffi::launch_mmq_gguf_id_q2_k,
-        GgmlDType::Q3K => ffi::launch_mmq_gguf_id_q3_k,
-        GgmlDType::Q4K => ffi::launch_mmq_gguf_id_q4_k,
-        GgmlDType::Q5K => ffi::launch_mmq_gguf_id_q5_k,
-        GgmlDType::Q6K => ffi::launch_mmq_gguf_id_q6_k,
+    let f: MmqMoeLauncher = match dtype {
+        GgmlDType::Q4_0 => ffi::launch_mmq_gguf_moe_q4_0,
+        GgmlDType::Q4_1 => ffi::launch_mmq_gguf_moe_q4_1,
+        GgmlDType::Q5_0 => ffi::launch_mmq_gguf_moe_q5_0,
+        GgmlDType::Q5_1 => ffi::launch_mmq_gguf_moe_q5_1,
+        GgmlDType::Q8_0 => ffi::launch_mmq_gguf_moe_q8_0,
+        GgmlDType::Q2K => ffi::launch_mmq_gguf_moe_q2_k,
+        GgmlDType::Q3K => ffi::launch_mmq_gguf_moe_q3_k,
+        GgmlDType::Q4K => ffi::launch_mmq_gguf_moe_q4_k,
+        GgmlDType::Q5K => ffi::launch_mmq_gguf_moe_q5_k,
+        GgmlDType::Q6K => ffi::launch_mmq_gguf_moe_q6_k,
         _ => return None,
     };
     Some(f)
 }
 
-type MmqIdLauncher = unsafe extern "C" fn(
-    tmp_fixup: *mut std::ffi::c_void,
+type MmqMoeLauncher = unsafe extern "C" fn(
     x: *const std::ffi::c_void,
     y: *const std::ffi::c_void,
     ids_dst: *const i32,
-    expert_bounds: *const i32,
+    tiles: *const std::ffi::c_void,
+    ntiles: i64,
     dst: *mut std::ffi::c_void,
     ncols_x: i64,
     nrows_x: i64,
-    ncols_dst: i64,
     stride_row_x: i64,
+    ncols_y: i64,
     stride_col_dst: i64,
-    n_experts: i64,
     stride_channel_x: i64,
-    ncols_max: i64,
-    mmq_x_cap: i64,
+    mmq_x: i64,
     cc: i32,
-    nsm: i32,
-    smpbo: i64,
     warp_size: i32,
     stream: *mut std::ffi::c_void,
 );
@@ -449,7 +445,8 @@ pub fn moe_supports(dtype: GgmlDType) -> bool {
 /// `mul_mat_id`): `qstorage` is `(n_experts, n, k)`, `x` f32 rows `(rows, k)` (contiguous). The `ids_src1.len()`
 /// (token, choice) pairs are given in expert order: pair `j` reads input row `ids_src1[j]` and writes output row
 /// `ids_dst[j]`, and expert `e`'s pairs are `expert_bounds[e]..expert_bounds[e + 1]`, at most `ncols_max` of them.
-/// Returns the output `(out_rows, n)` f32, every row written by one pair.
+/// Returns the output `(out_rows, n)` f32, every row written by one pair. It runs over the list of column tiles that
+/// hold pairs (as llama.cpp's later MMQ schedules `mul_mat_id`), a block per (tile, row tile), with no stream-k.
 #[allow(clippy::too_many_arguments)]
 pub fn moe_fwd(
     qstorage: &QCudaStorage,
@@ -463,14 +460,7 @@ pub fn moe_fwd(
     out_rows: usize,
 ) -> Result<CudaStorage> {
     let w_dtype = qstorage.dtype();
-    // The column tile: the launcher takes the fewest tiles for the busiest expert, which for a prompt's many experts
-    // of a few rows each leaves most of the others' tiles empty. Capped at four times the mean rows an expert (at least
-    // 32, a multiple of 8): for Qwen4's 512-token chunks (8 of 256 experts, 16 rows on average) 64 rather than 112 or
-    // 128, a 512-token prompt 2,950 to 3,090 tok/s over two GPUs; 16 and 32 were slower (more tiles, each loading its
-    // weights), 80 and 96 between.
-    let mmq_x_cap = (4 * ids_src1.len() / n_experts.max(1)).div_ceil(8) * 8;
-    let mmq_x_cap = mmq_x_cap.max(32);
-    let Some(launcher) = mmq_id_launcher(w_dtype) else {
+    let Some(launcher) = mmq_moe_launcher(w_dtype) else {
         crate::bail!("moe mmq: no kernel for {w_dtype:?}")
     };
     let qk = qk_for(w_dtype);
@@ -490,12 +480,28 @@ pub fn moe_fwd(
     let x_slice = x.as_cuda_slice::<f32>()?.slice(o1..o2);
     let x_ptr = x_slice.device_ptr(&stream).0 as *const std::ffi::c_void;
 
-    // The index arrays; ids_dst padded by a tile, which the kernel may read past the last pair.
+    // The index arrays (the kernel reads ids_dst only within a tile's pairs).
     let ids_src1 = dev.clone_htod(ids_src1)?;
-    let mut padded = ids_dst.to_vec();
-    padded.resize(pairs + 128, 0);
-    let ids_dst = dev.clone_htod(&padded)?;
-    let bounds = dev.clone_htod(expert_bounds)?;
+    let ids_dst = dev.clone_htod(ids_dst)?;
+    // The column tiles that hold rows, each expert's in order: (expert, first pair, end, 0).
+    // Their width: twice the mean rows an expert, a multiple of 16 from 16 to 64 (32 for Qwen4's 512-token chunks, 8
+    // of 256 experts: a 512-token prompt over two GPUs 3,500 at 16, 3,660 at 32, 3,600-3,620 at 48 and 64).
+    let mmq_x = (2 * pairs / n_experts.max(1)).div_ceil(16).clamp(1, 4) * 16;
+    let mut tiles: Vec<i32> = Vec::with_capacity(4 * (pairs / mmq_x + n_experts));
+    for (e, w) in expert_bounds.windows(2).enumerate() {
+        let (lo, hi) = (w[0], w[1]);
+        let mut c = lo;
+        while c < hi {
+            tiles.extend_from_slice(&[e as i32, c, hi.min(c + mmq_x as i32), 0]);
+            c += mmq_x as i32;
+        }
+    }
+    let ntiles = tiles.len() / 4;
+    if ntiles == 0 || ncols_max == 0 {
+        let out = dev.alloc_zeros::<f32>(out_rows * n)?;
+        return Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()));
+    }
+    let tiles = dev.clone_htod(&tiles)?;
 
     let k_padded = pad(pad(k, MATRIX_ROW_PADDING), 4 * QK8_1);
     let blocks_per_row = k_padded / (4 * QK8_1);
@@ -504,11 +510,7 @@ pub fn moe_fwd(
     // SAFETY: the quantizer writes every gathered row before the kernel reads them; the padding is never summed.
     let scratch = unsafe { dev.alloc::<u8>((pairs + 128) * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE)? };
     let scratch_ptr = scratch.device_ptr(&stream).0 as *mut std::ffi::c_void;
-    // The stream-k fixup's partial tiles, likewise the call's own (an SM's tile at most, 128 by 128 f32).
     let di = get_device_info(dev);
-    // SAFETY: the kernel writes a partial tile before the fixup reads it.
-    let fixup = unsafe { dev.alloc::<f32>(di.nsm.max(1) as usize * 128 * 128)? };
-    let fixup_ptr = fixup.device_ptr(&stream).0 as *mut std::ffi::c_void;
 
     let weight_ptr = qstorage.device_ptr()? as *const std::ffi::c_void;
     // SAFETY: every row of the output is written by the one pair that maps to it.
@@ -534,24 +536,20 @@ pub fn moe_fwd(
             stream_ptr,
         );
         launcher(
-            fixup_ptr,
             weight_ptr,
             scratch_ptr as *const std::ffi::c_void,
             ids_dst.device_ptr(&stream).0 as *const i32,
-            bounds.device_ptr(&stream).0 as *const i32,
+            tiles.device_ptr(&stream).0 as *const std::ffi::c_void,
+            ntiles as i64,
             out_ptr,
             k as i64,
             n as i64,
-            pairs as i64,
             (k / qk) as i64,
+            pairs as i64,
             n as i64,
-            n_experts as i64,
             (n * k / qk) as i64,
-            ncols_max as i64,
-            mmq_x_cap as i64,
+            mmq_x as i64,
             di.cc,
-            di.nsm,
-            di.smpbo,
             di.warp_size,
             stream_ptr,
         );

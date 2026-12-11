@@ -2021,12 +2021,11 @@ fn packed_matmul_with_a_partial_tile() -> Result<()> {
 }
 
 /// The MMQ mixture-of-experts product (a prompt's, on a CUDA GPU) gives what the indexed product gives, for an input
-/// row shared by a token's choices and for a row per choice.
+/// row shared by a token's choices and for a row per choice: experts routed evenly (one column tile each), and
+/// skewed (one expert every token's, several tiles; half of them none) with output rows not a whole number of tiles.
 #[cfg(feature = "cuda")]
 #[test]
 fn moe_mmq_forward_cuda() -> Result<()> {
-    let dev = &Device::new_cuda(0)?;
-    let (experts, n, t, topk) = (16, 256, 40, 4);
     // Rows of 512 values, and of 256 (less than the rows' padding to 512 of the quantized input).
     for (dtype, k) in [
         (GgmlDType::Q4K, 512),
@@ -2036,6 +2035,24 @@ fn moe_mmq_forward_cuda() -> Result<()> {
         (GgmlDType::Q4K, 256),
         (GgmlDType::Q8_0, 256),
     ] {
+        moe_mmq_case(dtype, k, 16, 256, 40, false)?;
+    }
+    moe_mmq_case(GgmlDType::Q4K, 512, 24, 200, 150, true)?;
+    moe_mmq_case(GgmlDType::Q6K, 256, 24, 200, 150, true)
+}
+
+#[cfg(feature = "cuda")]
+fn moe_mmq_case(
+    dtype: GgmlDType,
+    k: usize,
+    experts: usize,
+    n: usize,
+    t: usize,
+    skewed: bool,
+) -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    let topk = 4;
+    {
         let w = Tensor::randn(0f32, 1.0, (experts * n, k), &Device::Cpu)?;
         let rows = quantized::QTensor::quantize(&w, dtype)?;
         let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
@@ -2045,7 +2062,16 @@ fn moe_mmq_forward_cuda() -> Result<()> {
             (experts, n, k),
         )?;
         let ids: Vec<u32> = (0..t * topk)
-            .map(|i| ((i * 7 + i / topk) % experts) as u32)
+            .map(|i| {
+                let (ti, c) = (i / topk, i % topk);
+                if !skewed {
+                    ((i * 7 + ti) % experts) as u32
+                } else if c == 0 {
+                    0
+                } else {
+                    ((c + ti % 4) % (experts / 2)) as u32
+                }
+            })
             .collect();
         let ids = Tensor::from_vec(ids, (t, topk), dev)?;
         for per_choice in [false, true] {
@@ -2072,7 +2098,7 @@ fn moe_mmq_forward_cuda() -> Result<()> {
             // The input quantized a scale per 32 values (MMQ) or per 256 (the CPU): up to about 2% apart on random rows.
             assert!(
                 err < 0.03 * scale,
-                "{dtype:?} per choice {per_choice}: {err} of {scale}"
+                "{dtype:?} per choice {per_choice}, skewed {skewed}: {err} of {scale}"
             );
         }
     }
