@@ -355,6 +355,31 @@ impl candle::CustomOp1 for TopkSoftmax {
         let TopkSoftmax { rows, e, k } = *self;
         let dev = s.device.clone();
         let logits = gpu::view(s, l, "topk_softmax")?;
+        if e <= 512 && k <= 32 {
+            // The logits in registers, the ids and weights written straight into one buffer: one launch.
+            // SAFETY: the kernel writes every id and weight.
+            let both = unsafe { dev.alloc::<f32>(2 * rows * k)? };
+            let func = dev.get_or_load_func("topk_softmax_reg_f32", &kernels::FUSED)?;
+            let (r_i, e_i, k_i) = (rows as i32, e as i32, k as i32);
+            let mut b = func.builder();
+            b.arg(&logits);
+            b.arg(&both);
+            b.arg(&r_i);
+            b.arg(&e_i);
+            b.arg(&k_i);
+            let cfg = LaunchConfig {
+                grid_dim: (rows as u32, 1, 1),
+                block_dim: (32, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: ffi; sizes from the checked shapes.
+            unsafe { b.launch(cfg) }.w()?;
+            drop(b);
+            return Ok((
+                candle::CudaStorage::wrap_cuda_slice(both, dev),
+                Shape::from(2 * rows * k),
+            ));
+        }
         // SAFETY: the kernel writes every id and weight.
         let ids = unsafe { dev.alloc::<u32>(rows * k)? };
         let weights = unsafe { dev.alloc::<f32>(rows * k)? };

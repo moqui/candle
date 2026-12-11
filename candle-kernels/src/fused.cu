@@ -81,6 +81,69 @@ extern "C" __global__ void topk_softmax_f32(const float *logits, uint32_t *ids, 
     }
 }
 
+// The same routing for up to 512 experts and k up to 32, into one buffer (the ids as f32, then the weights, rows * k
+// each): a lane's logits in registers, read once; k rounds of the warp's argmax (the lower index on a tie), the
+// winning lane masking its value; lane s keeps the s-th choice, and the softmax over the choices is a warp sum.
+#define TOPK_PER_LANE 16
+extern "C" __global__ void topk_softmax_reg_f32(const float *logits, float *out, int rows, int E, int k) {
+    const int row = blockIdx.x;
+    const int lane = threadIdx.x;
+    if (row >= rows) {
+        return;
+    }
+    const float *l = logits + (size_t)row * E;
+    float v[TOPK_PER_LANE];
+#pragma unroll
+    for (int i = 0; i < TOPK_PER_LANE; ++i) {
+        const int e = lane + 32 * i;
+        v[i] = e < E ? l[e] : -INFINITY;
+    }
+    float mine_v = -INFINITY;
+    int mine_i = 0;
+    for (int s = 0; s < k; ++s) {
+        // The lane's best: its slots are in increasing index, so the first of equal values is the lower index.
+        float best = -INFINITY;
+        int best_i = 0x7fffffff;
+#pragma unroll
+        for (int i = 0; i < TOPK_PER_LANE; ++i) {
+            if (v[i] > best) {
+                best = v[i];
+                best_i = lane + 32 * i;
+            }
+        }
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffff, best, o);
+            const int oi = __shfl_xor_sync(0xffffffff, best_i, o);
+            if (ov > best || (ov == best && oi < best_i)) {
+                best = ov;
+                best_i = oi;
+            }
+        }
+        if ((best_i & 31) == lane) {
+#pragma unroll
+            for (int i = 0; i < TOPK_PER_LANE; ++i) {
+                if (i == (best_i >> 5)) {
+                    v[i] = -INFINITY;
+                }
+            }
+        }
+        if (lane == s) {
+            mine_v = best;
+            mine_i = best_i;
+        }
+    }
+    const float m = __shfl_sync(0xffffffff, mine_v, 0);
+    const float ex = lane < k ? expf(mine_v - m) : 0.f;
+    float sum = ex;
+    for (int o = 16; o > 0; o >>= 1) {
+        sum += __shfl_xor_sync(0xffffffff, sum, o);
+    }
+    if (lane < k) {
+        out[(size_t)row * k + lane] = (float)mine_i;
+        out[(size_t)rows * k + (size_t)row * k + lane] = ex / sum;
+    }
+}
+
 // out = silu(g) * u, element by element.
 extern "C" __global__ void silu_mul_f32(const float *g, const float *u, float *out, size_t n) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;

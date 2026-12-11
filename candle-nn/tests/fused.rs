@@ -52,6 +52,30 @@ fn run(device: &Device) -> Result<()> {
         "topk_softmax",
     )?;
 
+    // Ties (logits rounded to halves) chosen as the CPU chooses them (the lower index first), for expert counts not a
+    // multiple of 32, past the register kernel's 512 (the general one), and k from 1 to 32.
+    for (rows, e, k) in [
+        (5, 256, 8),
+        (4, 40, 3),
+        (2, 600, 4),
+        (3, 64, 32),
+        (2, 100, 1),
+    ] {
+        let logits = ((r(&[rows, e])? * 2.0)?.round()? / 2.0)?;
+        let (ids, weights) = topk_softmax(&logits, k)?;
+        let (want_ids, want_w) = topk_softmax(&logits.to_device(&Device::Cpu)?, k)?;
+        assert_eq!(
+            ids.to_vec2::<u32>()?,
+            want_ids.to_vec2::<u32>()?,
+            "{rows} x {e}, top {k}"
+        );
+        close(
+            &weights.to_device(&Device::Cpu)?,
+            &want_w,
+            "topk_softmax ties",
+        )?;
+    }
+
     let (g, u) = (r(&[3, 40])?, r(&[3, 40])?);
     close(
         &silu_mul(&g, &u)?,
