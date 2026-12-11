@@ -23,6 +23,7 @@ pub mod cpu_flash_attention;
 pub mod embedding;
 pub mod encoding;
 pub mod func;
+pub mod gated_delta_net;
 pub mod group_norm;
 pub mod init;
 pub mod kv_cache;
