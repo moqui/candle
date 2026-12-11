@@ -3944,6 +3944,8 @@ struct mmq_args {
     int64_t nchannels_x; int64_t nchannels_y; int64_t stride_channel_x; int64_t stride_channel_y; int64_t stride_channel_dst;
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     bool use_stream_k; int64_t ncols_max;
+    // The widest column tile to pick (0 for any): for experts, chosen from their counts of rows.
+    int64_t mmq_x_cap;
 };
 
 template<ggml_type type>

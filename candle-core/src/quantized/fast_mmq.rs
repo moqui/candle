@@ -432,6 +432,7 @@ type MmqIdLauncher = unsafe extern "C" fn(
     n_experts: i64,
     stride_channel_x: i64,
     ncols_max: i64,
+    mmq_x_cap: i64,
     cc: i32,
     nsm: i32,
     smpbo: i64,
@@ -462,6 +463,13 @@ pub fn moe_fwd(
     out_rows: usize,
 ) -> Result<CudaStorage> {
     let w_dtype = qstorage.dtype();
+    // The column tile: the launcher takes the fewest tiles for the busiest expert, which for a prompt's many experts
+    // of a few rows each leaves most of the others' tiles empty. Capped at four times the mean rows an expert (at least
+    // 32, a multiple of 8): for Qwen4's 512-token chunks (8 of 256 experts, 16 rows on average) 64 rather than 112 or
+    // 128, a 512-token prompt 2,950 to 3,090 tok/s over two GPUs; 16 and 32 were slower (more tiles, each loading its
+    // weights), 80 and 96 between.
+    let mmq_x_cap = (4 * ids_src1.len() / n_experts.max(1)).div_ceil(8) * 8;
+    let mmq_x_cap = mmq_x_cap.max(32);
     let Some(launcher) = mmq_id_launcher(w_dtype) else {
         crate::bail!("moe mmq: no kernel for {w_dtype:?}")
     };
@@ -540,6 +548,7 @@ pub fn moe_fwd(
             n_experts as i64,
             (n * k / qk) as i64,
             ncols_max as i64,
+            mmq_x_cap as i64,
             di.cc,
             di.nsm,
             di.smpbo,

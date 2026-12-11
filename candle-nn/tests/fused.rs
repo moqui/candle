@@ -124,13 +124,19 @@ fn fused_cuda() -> Result<()> {
 fn attention(device: &Device) -> Result<()> {
     // A prompt's few tokens, and a decode step's one.
     for t in [3, 1] {
-        attention_of(device, t, 4, 2, 64, 16)?;
+        attention_of(device, t, 4, 2, 64, 16, 5, 16, 1e-4)?;
         // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
-        attention_of(device, t, 16, 2, 256, 64)?;
+        attention_of(device, t, 16, 2, 256, 64, 5, 16, 1e-4)?;
     }
+    // Prompts long enough for CUDA's tensor-core kernel (f16 products): several of its tiles of keys and of tokens,
+    // ending part way through each, after a cache with earlier positions and with room past the prompt.
+    attention_of(device, 70, 16, 2, 256, 64, 37, 160, 5e-3)?;
+    attention_of(device, 41, 4, 2, 128, 32, 0, 64, 5e-3)?;
+    attention_of(device, 33, 8, 1, 64, 16, 9, 48, 5e-3)?;
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn attention_of(
     device: &Device,
     t: usize,
@@ -138,6 +144,9 @@ fn attention_of(
     hk: usize,
     d: usize,
     rot: usize,
+    pos0: usize,
+    cap: usize,
+    tolerance: f32,
 ) -> Result<()> {
     use candle_nn::fused::{attention_gated, kv_write, qk_norm_rope, AttentionShape};
     let shape = AttentionShape {
@@ -146,7 +155,7 @@ fn attention_of(
         head_dim: d,
         rot,
     };
-    let (pos0, cap, eps, theta) = (5, 16, 1e-6f32, 10_000f64);
+    let (eps, theta) = (1e-6f32, 10_000f64);
     let r = |s: &[usize]| Tensor::randn(0f32, 1.0, s, device);
     let (qg, k, v) = (r(&[t, h * 2 * d])?, r(&[t, hk * d])?, r(&[t, hk, d])?);
     let (qn, kn) = (r(&[d])?, r(&[d])?);
@@ -181,7 +190,8 @@ fn attention_of(
     close(&kr, &k_want, "qk_norm_rope k")?;
 
     // A cache with pos0 earlier positions, then this step's rows written in.
-    let cache = Tensor::zeros((2, hk, cap, d), DType::F32, device)?;
+    // Positions past the prompt hold garbage the attention must not read: NaN.
+    let cache = (Tensor::zeros((2, hk, cap, d), DType::F32, device)? + f64::NAN)?;
     let (old_k, old_v) = (r(&[pos0, hk, d])?, r(&[pos0, hk, d])?);
     kv_write(&cache, &old_k, &old_v, 0)?;
     kv_write(&cache, &kr, &v, pos0)?;
@@ -219,7 +229,15 @@ fn attention_of(
         }
     }
     let want = Tensor::stack(&want, 0)?.reshape((t, h * d))?;
-    close(&got, &want, "attention_gated")?;
+    let diff = (&got - &want)?
+        .abs()?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(
+        diff < tolerance,
+        "attention_gated, {t} tokens of {h} heads of {d}: {diff}"
+    );
     Ok(())
 }
 
@@ -232,4 +250,37 @@ fn attention_cpu() -> Result<()> {
 #[test]
 fn attention_cuda() -> Result<()> {
     attention(&Device::new_cuda(0)?)
+}
+
+/// CUDA attention's time at Qwen4's shape for a prompt of `ATTN_T` tokens (512) after `ATTN_POS0` (0):
+/// `cargo test --release -p candle-nn --features cuda --test fused attention_cuda_time -- --ignored --nocapture`.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "a timing"]
+fn attention_cuda_time() -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    let env = |k: &str, d: usize| {
+        std::env::var(k)
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(d)
+    };
+    let (t, pos0) = (env("ATTN_T", 512), env("ATTN_POS0", 0));
+    let (h, hk, d) = (16, 2, 256);
+    let q = Tensor::randn(0f32, 1.0, (t, h, d), dev)?;
+    let qg = Tensor::randn(0f32, 1.0, (t, h * 2 * d), dev)?;
+    let cache = Tensor::randn(0f32, 1.0, (2, hk, 4096, d), dev)?;
+    let scale = 1.0 / (d as f32).sqrt();
+    candle_nn::fused::attention_gated(&q, &cache, &qg, pos0, scale)?;
+    dev.synchronize()?;
+    let started = std::time::Instant::now();
+    for _ in 0..50 {
+        candle_nn::fused::attention_gated(&q, &cache, &qg, pos0, scale)?;
+    }
+    dev.synchronize()?;
+    println!(
+        "attention_gated, {t} tokens after {pos0}: {:.3} ms",
+        started.elapsed().as_secs_f64() * 1e3 / 50.0
+    );
+    Ok(())
 }

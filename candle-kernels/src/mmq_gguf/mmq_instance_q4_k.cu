@@ -84,7 +84,8 @@ static void launch_mmq_case_q4_k(float * tmp_fixup, const mmq_args & args, cudaS
 
     int mmq_x_best = 0;
     int ntiles_x_best = INT_MAX;
-    for (int mmq_x = 8; mmq_x <= mmq_x_max && ntiles_x_best > 1; mmq_x += 8) {
+    const int mmq_x_top = args.mmq_x_cap > 0 && args.mmq_x_cap < mmq_x_max ? (int)args.mmq_x_cap : mmq_x_max;
+    for (int mmq_x = 8; mmq_x <= mmq_x_top && ntiles_x_best > 1; mmq_x += 8) {
         const int granularity = (turing_mma_available(cc) && mmq_x >= 48) ? 16 : 8;
         if (mmq_x % granularity != 0) continue;
         const size_t nbs = mmq_get_nbytes_shared<GGML_TYPE_Q4_K>(mmq_x, mmq_y, cc, warp_size_host, nwarps);
@@ -143,7 +144,7 @@ extern "C" void launch_mmq_gguf_id_q4_k(
     const void *x, const void *y_q8_1_mmq, const int32_t *ids_dst, const int32_t *expert_bounds, void *dst,
     int64_t ncols_x, int64_t nrows_x, int64_t ncols_dst,
     int64_t stride_row_x, int64_t stride_col_dst,
-    int64_t n_experts, int64_t stride_channel_x, int64_t ncols_max,
+    int64_t n_experts, int64_t stride_channel_x, int64_t ncols_max, int64_t mmq_x_cap,
     int cc, int nsm, int64_t smpbo, int warp_size_host,
     void *stream) {
 
@@ -154,7 +155,7 @@ extern "C" void launch_mmq_gguf_id_q4_k(
         ncols_x, nrows_x, ncols_dst, stride_row_x, ncols_dst, stride_col_dst,
         n_experts, n_experts, stride_channel_x, 0, 0,
         1, 1, 0, 0, 0,
-        use_stream_k, ncols_max
+        use_stream_k, ncols_max, mmq_x_cap
     };
 
     launch_mmq_case_q4_k((float *)tmp_fixup_ptr, args, (cudaStream_t)stream, cc, nsm, smpbo, warp_size_host);

@@ -2,6 +2,7 @@
 // row-major and contiguous.
 #include <stdint.h>
 #include <float.h>
+#include <cuda_fp16.h>
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.f / (1.f + expf(-x)); }
@@ -372,3 +373,282 @@ __device__ void attention_gated(const float *q, const float *cache, const float 
 ATTN_KERNEL(2)
 ATTN_KERNEL(4)
 ATTN_KERNEL(8)
+
+// The same attention for a prompt, on the tensor cores (f16 products, f32 sums), as flash attention.
+//
+// First attn_kv_half copies the cache's keys and values, positions 0 .. n, to f16: the keys as they are (Hk, n_pad,
+// D), the values transposed (Hk, D, n_pad), with zeros from n to n_pad (a multiple of ATTN_BK).
+//
+// Then a block per key/value head and run of tokens holds 64 query rows (each token's query heads that read that
+// key/value head) in 4 warps of 16. Tiles of ATTN_BK positions' keys and values are copied into shared memory
+// (cp.async, two buffers in turn: the next tile's copy runs while this one is read), and read by every row; each warp
+// keeps its rows' scores, running maxima and sums and outputs in registers, in the layouts of mma.m16n8k16. Dynamic
+// shared memory: attn_mma_smem(D) bytes. Rows past the last token are computed (on that token's keys) and not
+// written.
+constexpr int ATTN_ROWS = 64;
+constexpr int ATTN_BK = 16;
+
+__host__ __device__ constexpr int attn_mma_smem(int D) {
+    return (ATTN_ROWS * (D + 8) + 2 * ATTN_BK * (D + 8) + 2 * D * (ATTN_BK + 8)) * 2;
+}
+
+template <int D>
+__device__ void attn_kv_half(const float *cache, __half *kh, __half *vth, int Hk, int cap, int n, int n_pad) {
+    const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t per = (size_t)n_pad * D;
+    if (i >= 2 * Hk * per) {
+        return;
+    }
+    const int which = i / (Hk * per);  // 0 keys, 1 values
+    const size_t r = i % (Hk * per);
+    const int hk = r / per;
+    if (which == 0) {
+        const int p = (r % per) / D;
+        const int d = r % D;
+        kh[r] = __float2half_rn(p < n ? cache[((size_t)hk * cap + p) * D + d] : 0.f);
+    } else {
+        // Transposed, written in order: consecutive threads take consecutive positions of a dim.
+        const int d = (r % per) / n_pad;
+        const int p = r % n_pad;
+        vth[r] = __float2half_rn(p < n ? cache[(((size_t)Hk + hk) * cap + p) * D + d] : 0.f);
+    }
+}
+
+__device__ __forceinline__ uint32_t attn_pack(float lo, float hi) {
+    __half2 h = __floats2half2_rn(lo, hi);
+    return *reinterpret_cast<uint32_t *>(&h);
+}
+
+__device__ __forceinline__ void attn_mma(float c[4], const uint32_t a[4], uint32_t b0, uint32_t b1) {
+#if __CUDA_ARCH__ >= 800
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, "
+        "{%0, %1, %2, %3};"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+#else
+    __trap();
+#endif
+}
+
+__device__ __forceinline__ void attn_copy16(void *dst, const void *src) {
+#if __CUDA_ARCH__ >= 800
+    const unsigned d = (unsigned)__cvta_generic_to_shared(dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(d), "l"(src));
+#else
+    *reinterpret_cast<uint4 *>(dst) = *reinterpret_cast<const uint4 *>(src);
+#endif
+}
+
+__device__ __forceinline__ void attn_copy_commit() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.commit_group;");
+#endif
+}
+
+// Wait for all but the last `N` committed copies.
+template <int N>
+__device__ __forceinline__ void attn_copy_wait() {
+#if __CUDA_ARCH__ >= 800
+    asm volatile("cp.async.wait_group %0;" ::"n"(N));
+#endif
+}
+
+template <int D>
+__device__ void attention_gated_mma(const float *q, const __half *kh, const __half *vth, const float *qg, float *out,
+                                    int T, int H, int Hk, int n_pad, int pos0, float scale) {
+    constexpr int QS = D + 8;        // row stride of the queries and keys in shared memory (halves)
+    constexpr int VS = ATTN_BK + 8;  // of the transposed values
+    constexpr int NT = ATTN_BK / 8;  // score tiles of 8 positions a warp
+    constexpr int DT = D / 8;        // output tiles of 8 dims
+    extern __shared__ __align__(16) unsigned char attn_smem[];
+    __half *sq = reinterpret_cast<__half *>(attn_smem);
+    __half *sk0 = sq + ATTN_ROWS * QS;                // two buffers of keys
+    __half *svt0 = sk0 + 2 * ATTN_BK * QS;            // and of transposed values
+
+    const int G = H / Hk;            // query heads a key/value head serves
+    const int TQ = ATTN_ROWS / G;    // tokens a block
+    // The last tokens' blocks, which see the most keys, first.
+    const int t0 = (gridDim.x - 1 - blockIdx.x) * TQ;
+    const int hk = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int g = lane / 4;          // the fragment's row (and row + 8)
+    const int tig = lane % 4;        // its column pair
+    const int last = min(t0 + TQ, T) - 1;
+    const int keys_end = pos0 + last + 1;  // the block's rows see no position past this
+    const __half *keys = kh + (size_t)hk * n_pad * D;
+    const __half *values = vth + (size_t)hk * D * n_pad;
+
+    // A tile's copy: ATTN_BK keys of D halves (D / 8 pieces of 16 bytes each), D dims of ATTN_BK values' halves.
+    auto stage = [&](int kb, int buf) {
+        __half *sk = sk0 + buf * ATTN_BK * QS;
+        __half *svt = svt0 + buf * D * VS;
+        for (int i = tid; i < ATTN_BK * D / 8; i += blockDim.x) {
+            const int n = i / (D / 8);
+            const int d = (i % (D / 8)) * 8;
+            attn_copy16(sk + n * QS + d, keys + (size_t)(kb + n) * D + d);
+        }
+        for (int i = tid; i < D * ATTN_BK / 8; i += blockDim.x) {
+            const int d = i / (ATTN_BK / 8);
+            const int n = (i % (ATTN_BK / 8)) * 8;
+            attn_copy16(svt + d * VS + n, values + (size_t)d * n_pad + kb + n);
+        }
+        attn_copy_commit();
+    };
+    stage(0, 0);
+
+    // The queries, scaled for exp2: row r is token t0 + r / G, head hk * G + r % G.
+    const float qscale = scale * 1.4426950408889634f;
+    for (int i = tid; i < ATTN_ROWS * D / 2; i += blockDim.x) {
+        const int r = i / (D / 2);
+        const int d = (i % (D / 2)) * 2;
+        const int t = min(t0 + r / G, T - 1);
+        const float2 v = *reinterpret_cast<const float2 *>(q + ((size_t)t * H + hk * G + r % G) * D + d);
+        *reinterpret_cast<__half2 *>(sq + r * QS + d) = __floats2half2_rn(v.x * qscale, v.y * qscale);
+    }
+
+    const int row0 = warp * 16 + g;  // the thread's two rows: row0 and row0 + 8
+    const int lim0 = pos0 + min(t0 + row0 / G, T - 1);
+    const int lim1 = pos0 + min(t0 + (row0 + 8) / G, T - 1);
+    float o[DT][4];
+#pragma unroll
+    for (int i = 0; i < DT; ++i) {
+        o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    }
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+
+    for (int kb = 0, buf = 0; kb < keys_end; kb += ATTN_BK, buf ^= 1) {
+        // The next tile's copy into the other buffer, which every warp finished reading at the last tile's end.
+        if (kb + ATTN_BK < keys_end) {
+            stage(kb + ATTN_BK, buf ^ 1);
+            attn_copy_wait<1>();
+        } else {
+            attn_copy_wait<0>();
+        }
+        __syncthreads();  // this tile's copy (and at the first, the queries) seen by every thread
+        const __half *sk = sk0 + buf * ATTN_BK * QS;
+        const __half *svt = svt0 + buf * D * VS;
+
+        // Scores: the warp's 16 rows by the tile's positions.
+        float sc[NT][4];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
+        }
+        const __half *qa = sq + (warp * 16 + g) * QS + 2 * tig;
+#pragma unroll 4
+        for (int kd = 0; kd < D; kd += 16) {
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t *>(qa + kd);
+            a[1] = *reinterpret_cast<const uint32_t *>(qa + 8 * QS + kd);
+            a[2] = *reinterpret_cast<const uint32_t *>(qa + kd + 8);
+            a[3] = *reinterpret_cast<const uint32_t *>(qa + 8 * QS + kd + 8);
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const __half *kp = sk + (nt * 8 + g) * QS + kd + 2 * tig;
+                attn_mma(sc[nt], a, *reinterpret_cast<const uint32_t *>(kp),
+                         *reinterpret_cast<const uint32_t *>(kp + 8));
+            }
+        }
+
+        // The causal mask, then the online softmax per row (a row's values are spread over the 4 threads of a g).
+        float x0 = -INFINITY, x1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const int p = kb + nt * 8 + 2 * tig;
+            if (p > lim0) sc[nt][0] = -INFINITY;
+            if (p + 1 > lim0) sc[nt][1] = -INFINITY;
+            if (p > lim1) sc[nt][2] = -INFINITY;
+            if (p + 1 > lim1) sc[nt][3] = -INFINITY;
+            x0 = fmaxf(x0, fmaxf(sc[nt][0], sc[nt][1]));
+            x1 = fmaxf(x1, fmaxf(sc[nt][2], sc[nt][3]));
+        }
+        x0 = fmaxf(x0, __shfl_xor_sync(0xffffffff, x0, 1));
+        x0 = fmaxf(x0, __shfl_xor_sync(0xffffffff, x0, 2));
+        x1 = fmaxf(x1, __shfl_xor_sync(0xffffffff, x1, 1));
+        x1 = fmaxf(x1, __shfl_xor_sync(0xffffffff, x1, 2));
+        // A row whose positions all lie past this tile's start has none here: keep its maximum.
+        const float n0 = fmaxf(m0, x0), n1 = fmaxf(m1, x1);
+        const float a0 = n0 == -INFINITY ? 1.f : exp2f(m0 - n0);
+        const float a1 = n1 == -INFINITY ? 1.f : exp2f(m1 - n1);
+        m0 = n0;
+        m1 = n1;
+        uint32_t pa[ATTN_BK / 16][4];
+        float r0 = 0.f, r1 = 0.f;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const float p0 = n0 == -INFINITY ? 0.f : exp2f(sc[nt][0] - n0);
+            const float p1 = n0 == -INFINITY ? 0.f : exp2f(sc[nt][1] - n0);
+            const float p2 = n1 == -INFINITY ? 0.f : exp2f(sc[nt][2] - n1);
+            const float p3 = n1 == -INFINITY ? 0.f : exp2f(sc[nt][3] - n1);
+            r0 += p0 + p1;
+            r1 += p2 + p3;
+            // Two score tiles of 8 positions are one A fragment of 16.
+            pa[nt / 2][(nt % 2) * 2] = attn_pack(p0, p1);
+            pa[nt / 2][(nt % 2) * 2 + 1] = attn_pack(p2, p3);
+        }
+        l0 = l0 * a0 + r0;
+        l1 = l1 * a1 + r1;
+#pragma unroll
+        for (int i = 0; i < DT; ++i) {
+            o[i][0] *= a0;
+            o[i][1] *= a0;
+            o[i][2] *= a1;
+            o[i][3] *= a1;
+        }
+        // Outputs: the probabilities by the values.
+#pragma unroll
+        for (int ks = 0; ks < ATTN_BK / 16; ++ks) {
+#pragma unroll
+            for (int i = 0; i < DT; ++i) {
+                const __half *vp = svt + (i * 8 + g) * VS + ks * 16 + 2 * tig;
+                attn_mma(o[i], pa[ks], *reinterpret_cast<const uint32_t *>(vp),
+                         *reinterpret_cast<const uint32_t *>(vp + 8));
+            }
+        }
+        __syncthreads();  // this tile is read by every warp before its buffer takes the tile after next
+    }
+
+    l0 += __shfl_xor_sync(0xffffffff, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffff, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 2);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = row0 + half * 8;
+        const int t = t0 + r / G;
+        if (t >= T) {
+            continue;
+        }
+        const int h = hk * G + r % G;
+        const float inv = 1.f / (half ? l1 : l0);
+        const float *gate = qg + ((size_t)t * H + h) * 2 * D + D;
+        float *dst = out + ((size_t)t * H + h) * D;
+#pragma unroll
+        for (int i = 0; i < DT; ++i) {
+            const int d = i * 8 + 2 * tig;
+            const float2 gv = *reinterpret_cast<const float2 *>(gate + d);
+            float2 v;
+            v.x = o[i][half * 2] * inv / (1.f + expf(-gv.x));
+            v.y = o[i][half * 2 + 1] * inv / (1.f + expf(-gv.y));
+            *reinterpret_cast<float2 *>(dst + d) = v;
+        }
+    }
+}
+
+#define ATTN_MMA_KERNEL(D)                                                                                             \
+    extern "C" __global__ void attn_kv_half_d##D(const float *cache, __half *kh, __half *vth, int Hk, int cap, int n,  \
+                                                 int n_pad) {                                                          \
+        attn_kv_half<D>(cache, kh, vth, Hk, cap, n, n_pad);                                                            \
+    }                                                                                                                  \
+    extern "C" __global__ void __launch_bounds__(128) attention_gated_mma_f32_d##D(                                    \
+        const float *q, const __half *kh, const __half *vth, const float *qg, float *out, int T, int H, int Hk,       \
+        int n_pad, int pos0, float scale) {                                                                            \
+        attention_gated_mma<D>(q, kh, vth, qg, out, T, H, Hk, n_pad, pos0, scale);                                     \
+    }
+
+ATTN_MMA_KERNEL(64)
+ATTN_MMA_KERNEL(128)
+ATTN_MMA_KERNEL(256)

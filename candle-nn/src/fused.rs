@@ -1184,6 +1184,14 @@ fn dot(a: &[f32], b: &[f32]) -> f32 {
     acc.iter().sum::<f32>() + tail
 }
 
+/// Prompts of this many tokens or more run attention on the tensor cores (CUDA, sm_80 and up); fewer, and decode steps,
+/// on the f32 kernel.
+#[cfg(feature = "cuda")]
+const ATTENTION_MMA_FROM: usize = 16;
+/// Query rows a tensor-core attention block holds (`ATTN_ROWS` in fused.cu).
+#[cfg(feature = "cuda")]
+const ATTENTION_MMA_ROWS: usize = 64;
+
 /// Causal attention of `q` `(T, heads, head_dim)` over `cache` `(2, kv_heads, cap, head_dim)`, whose first `pos0 + T`
 /// positions are filled: token `t` sees positions up to `pos0 + t`, and query head `h` reads key and value head
 /// `h / (heads / kv_heads)`. Scores are scaled by `scale`; each head's output is multiplied by sigmoid of its gate, the
@@ -1321,6 +1329,15 @@ impl candle::CustomOp3 for AttentionGated {
             _ => candle::bail!("attention_gated: no CUDA kernel for heads of {d}"),
         };
         let dev = s1.device.clone();
+        // A prompt on the tensor cores (sm_80 and up), where a key/value head's query heads fill its 64 rows evenly.
+        let group = heads / hk;
+        let tensor_cores = t >= ATTENTION_MMA_FROM && ATTENTION_MMA_ROWS.is_multiple_of(group) && {
+            use candle::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+            let ctx = dev.cuda_stream().context().clone();
+            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                .map(|major| major >= 8)
+                .unwrap_or(false)
+        };
         let (q, cache, qg) = (
             gpu::view(s1, l1, "attention_gated")?,
             gpu::view(s2, l2, "attention_gated")?,
@@ -1328,9 +1345,77 @@ impl candle::CustomOp3 for AttentionGated {
         );
         // SAFETY: the kernel writes every element.
         let out = unsafe { dev.alloc::<f32>(t * heads * d)? };
-        let func = dev.get_or_load_func(kernel, &kernels::FUSED)?;
         let (t_i, h_i, hk_i, c_i, p_i) =
             (t as i32, heads as i32, hk as i32, cap as i32, pos0 as i32);
+        if tensor_cores {
+            // The keys and the transposed values of positions 0 .. pos0 + t in f16, padded with zeros to a whole
+            // number of 16-position tiles; then the attention over them.
+            let n = pos0 + t;
+            let n_pad = n.div_ceil(16) * 16;
+            let (convert, name) = match d {
+                64 => ("attn_kv_half_d64", "attention_gated_mma_f32_d64"),
+                128 => ("attn_kv_half_d128", "attention_gated_mma_f32_d128"),
+                _ => ("attn_kv_half_d256", "attention_gated_mma_f32_d256"),
+            };
+            // SAFETY: attn_kv_half writes every element of both.
+            let kh = unsafe { dev.alloc::<u16>(hk * n_pad * d)? };
+            let vth = unsafe { dev.alloc::<u16>(hk * n_pad * d)? };
+            let func = dev.get_or_load_func(convert, &kernels::FUSED)?;
+            let (n_i, n_pad_i) = (n as i32, n_pad as i32);
+            let mut b = func.builder();
+            b.arg(&cache);
+            b.arg(&kh);
+            b.arg(&vth);
+            b.arg(&hk_i);
+            b.arg(&c_i);
+            b.arg(&n_i);
+            b.arg(&n_pad_i);
+            let total = 2 * hk * n_pad * d;
+            let cfg = LaunchConfig {
+                grid_dim: (total.div_ceil(256) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: ffi; the cache holds hk key and value heads of cap positions, n <= cap.
+            unsafe { b.launch(cfg) }.w()?;
+            drop(b);
+            // Shared memory: the 64 rows' queries, two tiles of 16 keys (both padded by 8 halves) and two of the
+            // values transposed (padded by 8), all f16: attn_mma_smem in fused.cu.
+            let smem = (ATTENTION_MMA_ROWS * (d + 8) + 2 * 16 * (d + 8) + 2 * d * (16 + 8)) * 2;
+            let tokens = ATTENTION_MMA_ROWS / group;
+            let func = dev.get_or_load_func(name, &kernels::FUSED)?;
+            use candle::cuda_backend::cudarc::driver::sys::CUfunction_attribute;
+            func.set_attribute(
+                CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+                smem as i32,
+            )
+            .w()?;
+            let mut b = func.builder();
+            b.arg(&q);
+            b.arg(&kh);
+            b.arg(&vth);
+            b.arg(&qg);
+            b.arg(&out);
+            b.arg(&t_i);
+            b.arg(&h_i);
+            b.arg(&hk_i);
+            b.arg(&n_pad_i);
+            b.arg(&p_i);
+            b.arg(&scale);
+            let cfg = LaunchConfig {
+                grid_dim: (t.div_ceil(tokens) as u32, hk as u32, 1),
+                block_dim: (128, 1, 1),
+                shared_mem_bytes: smem as u32,
+            };
+            // SAFETY: ffi; sizes from the checked shapes and the buffers above.
+            unsafe { b.launch(cfg) }.w()?;
+            drop(b);
+            return Ok((
+                candle::CudaStorage::wrap_cuda_slice(out, dev),
+                Shape::from((t, heads * d)),
+            ));
+        }
+        let func = dev.get_or_load_func(kernel, &kernels::FUSED)?;
         let mut b = func.builder();
         b.arg(&q);
         b.arg(&cache);
