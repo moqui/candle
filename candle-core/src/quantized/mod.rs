@@ -16,6 +16,8 @@ pub mod iq_quants;
 pub mod k_quants;
 #[cfg(feature = "metal")]
 pub mod metal;
+#[cfg(feature = "metal")]
+pub use metal::MoeGroups;
 #[cfg(target_arch = "x86_64")]
 pub(crate) mod moe_x86;
 #[cfg(target_arch = "x86_64")]
@@ -1004,6 +1006,48 @@ impl QTensor {
             let _ = (x, ids);
             Ok(None)
         }
+    }
+
+    /// A mixture of experts' product for many tokens on Metal: `self` is `(experts, n, k)`, `x` `(T, k)` (each token's
+    /// row, for all its choices) or `(T * topk, k)` (a row per choice), the routing grouped by [`MoeGroups`]. Each
+    /// expert's weights are read once for up to 32 of the pairs that chose it. Returns `(T, topk, n)` f32, as
+    /// [`Self::indexed_moe_forward`]; `None` where the dtype has no kernel.
+    #[cfg(feature = "metal")]
+    pub fn moe_grouped_forward(&self, x: &Tensor, groups: &MoeGroups) -> Result<Option<Tensor>> {
+        let (experts, n, k) = self.shape.dims3()?;
+        let x = x.contiguous()?;
+        if x.dims2()?.1 != k || groups.experts != experts {
+            crate::bail!(
+                "moe_grouped_forward: x {:?} and {} experts for weights {:?}",
+                x.shape(),
+                groups.experts,
+                self.shape
+            )
+        }
+        let (xs, xl) = x.storage_and_layout();
+        let (QStorage::Metal(q), Storage::Metal(xs)) = (&self.storage, &*xs) else {
+            crate::bail!("moe_grouped_forward: the weights and x must be on Metal")
+        };
+        let Some(out) = q.moe_grouped_forward((n, k), xs, xl, groups)? else {
+            return Ok(None);
+        };
+        Ok(Some(crate::tensor::from_storage(
+            Storage::Metal(out),
+            (groups.tokens, groups.topk, n),
+            crate::op::BackpropOp::none(),
+            false,
+        )))
+    }
+
+    /// The pairs of a routing `ids` `(T, topk)` u32 on Metal grouped by which of `experts` they chose.
+    #[cfg(feature = "metal")]
+    pub fn moe_groups(ids: &Tensor, experts: usize) -> Result<MoeGroups> {
+        let ids = ids.contiguous()?;
+        let (s, l) = ids.storage_and_layout();
+        let Storage::Metal(s) = &*s else {
+            crate::bail!("moe_groups: the ids must be on Metal")
+        };
+        MoeGroups::new(s, l, experts)
     }
 
     /// Whether [`Self::moe_swiglu_cpu`] has its expert-major kernel for a prompt's tokens with experts of these dtypes

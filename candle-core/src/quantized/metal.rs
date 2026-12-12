@@ -6,6 +6,10 @@ use std::sync::Arc;
 
 mod moe;
 
+/// The most input rows a product takes by [`candle_metal_kernels::call_quantized_matmul_few`]; more go through the
+/// matrix kernels.
+const FEW_ROWS: usize = 8;
+
 pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,
@@ -271,7 +275,7 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            metal_kernel_dtype(self.dtype)?,
+            metal_kernel_dtype(self.dtype),
             hidden,
             hidden * self.dtype.type_size() / self.dtype.block_size(),
             ids_len,
@@ -329,6 +333,34 @@ impl QMetalStorage {
             .with_label("qmatmul")
             .build()?;
         let encoder = device.command_encoder()?;
+        // A few wide rows by segments over several simdgroups: the kernels below run a row on one, and wait on it.
+        if let (1, true, Some(name)) = (
+            m,
+            k >= 4096 && n <= 1024,
+            candle_metal_kernels::quantized_matmul_mv_seg_kernel(metal_kernel_dtype(self.dtype)),
+        ) {
+            candle_metal_kernels::call_quantized_matmul_mv_seg(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                name,
+                (1, n, k),
+                k / self.dtype.block_size() * self.dtype.type_size(),
+                1,
+                8,
+                &self.buffer,
+                (
+                    storage.buffer(),
+                    layout.start_offset() * storage.dtype().size_in_bytes(),
+                ),
+                None,
+                (&dst, 0),
+            )
+            .map_err(MetalError::from)?;
+            let dst_storage =
+                crate::MetalStorage::new(dst, device.clone(), dst_shape.elem_count(), DType::F32);
+            return Ok((dst_storage, dst_shape));
+        }
         // In some cases it would be better to use the mm variant, though it has its drawbacks
         // around memory alignment.
         for batch_id in 0..m {
@@ -336,7 +368,7 @@ impl QMetalStorage {
                 device.device(),
                 &encoder,
                 device.kernels(),
-                metal_kernel_dtype(self.dtype)?,
+                metal_kernel_dtype(self.dtype),
                 (1, 1, n, k),
                 storage.buffer(),
                 (layout.start_offset() + batch_id * k) * storage.dtype().size_in_bytes(),
@@ -399,6 +431,31 @@ impl QMetalStorage {
 
         assert_eq!(storage.dtype(), DType::F32);
 
+        // A few rows by kernels of their own, rather than as a matrix kernel's tile of 32.
+        let rows = src_shape.elem_count() / k;
+        if self_shape.rank() == 2
+            && rows <= FEW_ROWS
+            && candle_metal_kernels::call_quantized_matmul_few(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                metal_kernel_dtype(self.dtype),
+                (rows, n, k),
+                k / self.dtype.block_size() * self.dtype.type_size(),
+                &self.buffer,
+                (
+                    storage.buffer(),
+                    layout.start_offset() * storage.dtype().size_in_bytes(),
+                ),
+                &dst,
+            )
+            .map_err(MetalError::from)?
+        {
+            let n = dst_shape.elem_count();
+            let dst_storage = crate::MetalStorage::new(dst, device.clone(), n, DType::F32);
+            return Ok((dst_storage, dst_shape));
+        }
+
         if self_shape.rank() > 4 {
             crate::bail!("weight rank ({}) must be <= 4", self_shape.rank())
         }
@@ -425,7 +482,7 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            metal_kernel_dtype(self.dtype)?,
+            metal_kernel_dtype(self.dtype),
             src0_l.dims(),
             &src0_stride,
             &self.buffer,
@@ -436,7 +493,8 @@ impl QMetalStorage {
                 .map(|x| x * DType::F32.size_in_bytes())
                 .collect::<Vec<_>>(),
             storage.buffer(),
-            src1_l.start_offset() * storage.dtype().size_in_bytes(),
+            // The input's own offset: src1_l has its shape alone, and a view starts where its rows do.
+            layout.start_offset() * storage.dtype().size_in_bytes(),
             dst_shape.dims(),
             0,
             &dst,
@@ -446,6 +504,62 @@ impl QMetalStorage {
         let dst_storage =
             crate::MetalStorage::new(dst, device.clone(), dst_shape.elem_count(), DType::F32);
         Ok((dst_storage, dst_shape))
+    }
+
+    /// [`super::QTensor::moe_grouped_forward`]: the weights `(experts, n, k)`, `x` `(T, k)` or `(T * topk, k)` f32,
+    /// contiguous; `None` where the dtype has no kernel.
+    pub(crate) fn moe_grouped_forward(
+        &self,
+        (n, k): (usize, usize),
+        x: &MetalStorage,
+        x_l: &Layout,
+        groups: &MoeGroups,
+    ) -> Result<Option<MetalStorage>> {
+        use crate::MetalError;
+        let Some(name) =
+            candle_metal_kernels::quantized_matmul_moe_kernel(metal_kernel_dtype(self.dtype))
+        else {
+            return Ok(None);
+        };
+        let pairs = groups.tokens * groups.topk;
+        let rows = x_l.shape().dim(0)?;
+        let div = match rows {
+            r if r == groups.tokens => groups.topk,
+            r if r == pairs => 1,
+            _ => crate::bail!(
+                "moe_grouped_forward: x {:?} for {} tokens of {} choices",
+                x_l.shape(),
+                groups.tokens,
+                groups.topk
+            ),
+        };
+        if x.dtype() != DType::F32 || !x_l.is_contiguous() {
+            crate::bail!("moe_grouped_forward: the input must be contiguous f32")
+        }
+        let device = x.device().clone();
+        let dst = device
+            .new_buffer_builder()
+            .with_size_for(pairs * n, DType::F32)
+            .with_label("moe_grouped")
+            .build()?;
+        let encoder = device.command_encoder()?;
+        candle_metal_kernels::call_quantized_matmul_moe(
+            device.device(),
+            &encoder,
+            device.kernels(),
+            name,
+            (n, k),
+            k / self.dtype.block_size() * self.dtype.type_size(),
+            div,
+            (&groups.tiles, groups.max_tiles),
+            &self.buffer,
+            (x.buffer(), x_l.start_offset() * DType::F32.size_in_bytes()),
+            &groups.order,
+            &dst,
+        )
+        .map_err(MetalError::from)?;
+        drop(encoder);
+        Ok(Some(MetalStorage::new(dst, device, pairs * n, DType::F32)))
     }
 
     pub fn data(&self) -> Result<Vec<u8>> {
@@ -489,9 +603,9 @@ fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     slice.to_vec()
 }
 
-/// The Metal kernels' name for a quantized dtype; the IQ quantizations have no Metal kernels.
-fn metal_kernel_dtype(value: GgmlDType) -> Result<candle_metal_kernels::GgmlDType> {
-    let dtype = match value {
+/// The Metal kernels' name for a quantized dtype.
+fn metal_kernel_dtype(value: GgmlDType) -> candle_metal_kernels::GgmlDType {
+    match value {
         GgmlDType::Q4_0 => candle_metal_kernels::GgmlDType::Q4_0,
         GgmlDType::Q4_1 => candle_metal_kernels::GgmlDType::Q4_1,
         GgmlDType::Q5_0 => candle_metal_kernels::GgmlDType::Q5_0,
@@ -507,9 +621,73 @@ fn metal_kernel_dtype(value: GgmlDType) -> Result<candle_metal_kernels::GgmlDTyp
         GgmlDType::F16 => candle_metal_kernels::GgmlDType::F16,
         GgmlDType::F32 => candle_metal_kernels::GgmlDType::F32,
         GgmlDType::BF16 => candle_metal_kernels::GgmlDType::BF16,
-        GgmlDType::IQ4NL | GgmlDType::IQ4XS => {
-            crate::bail!("no Metal kernels for {value:?}, dequantize it first")
+        GgmlDType::IQ4NL => candle_metal_kernels::GgmlDType::IQ4NL,
+        GgmlDType::IQ4XS => candle_metal_kernels::GgmlDType::IQ4XS,
+    }
+}
+
+/// The (token, choice) pairs of a mixture of experts grouped by expert on Metal, for
+/// [`super::QTensor::moe_grouped_forward`]: made once for a layer's three products.
+pub struct MoeGroups {
+    pub(crate) tokens: usize,
+    pub(crate) topk: usize,
+    pub(crate) experts: usize,
+    /// The pairs (`token * topk + choice`) by expert.
+    order: Arc<Buffer>,
+    /// `(expert, its first pair's place in order, how many, 0)`, up to 32 pairs each; empty ones after the last.
+    tiles: Arc<Buffer>,
+    max_tiles: usize,
+}
+
+impl MoeGroups {
+    /// `ids` `(T, topk)` u32, contiguous, of `experts`.
+    pub(crate) fn new(ids: &MetalStorage, ids_l: &Layout, experts: usize) -> Result<Self> {
+        use candle_metal_kernels::{call_fused, FusedArg, FusedGrid, MOE_TILE_PAIRS};
+        let (tokens, topk) = ids_l.shape().dims2()?;
+        if ids.dtype() != DType::U32 || !ids_l.is_contiguous() || experts == 0 {
+            crate::bail!("MoeGroups: the ids must be contiguous u32")
         }
-    };
-    Ok(dtype)
+        let device = ids.device();
+        let pairs = tokens * topk;
+        // Each expert's pairs fill whole tiles but for its last.
+        let max_tiles = pairs / MOE_TILE_PAIRS + experts.min(pairs);
+        let buffer = |n: usize| {
+            device
+                .new_buffer_builder()
+                .with_size_for(n, DType::U32)
+                .with_label("moe_groups")
+                .build()
+        };
+        let (order, tiles) = (buffer(pairs)?, buffer(4 * max_tiles)?);
+        let encoder = device.command_encoder()?;
+        call_fused(
+            device.device(),
+            &encoder,
+            device.kernels(),
+            "moe_group",
+            &[
+                FusedArg::In(
+                    ids.buffer(),
+                    ids_l.start_offset() * DType::U32.size_in_bytes(),
+                ),
+                FusedArg::Out(&order, 0),
+                FusedArg::Out(&tiles, 0),
+                FusedArg::I32(pairs as i32),
+                FusedArg::I32(experts as i32),
+                FusedArg::I32(MOE_TILE_PAIRS as i32),
+                FusedArg::I32(max_tiles as i32),
+            ],
+            &[experts * 4],
+            FusedGrid::Groups([1, 1, 1], 512),
+        )
+        .map_err(crate::MetalError::from)?;
+        Ok(Self {
+            tokens,
+            topk,
+            experts,
+            order,
+            tiles,
+            max_tiles,
+        })
+    }
 }

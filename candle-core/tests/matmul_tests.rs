@@ -294,3 +294,32 @@ test_device!(
 );
 test_device!(squeeze_mm, squeeze_mm_cpu, squeeze_mm_gpu, squeeze_mm_metal);
 test_device!(mm_layout, mm_layout_cpu, mm_layout_gpu, mm_layout_metal);
+
+/// A few rows by a transposed weight on Metal (a kernel of its own) as the CPU multiplies them, from offsets too.
+#[cfg(feature = "metal")]
+#[test]
+fn few_rows_matmul_metal() -> Result<()> {
+    let (dev, cpu) = (&Device::new_metal(0)?, &Device::Cpu);
+    for (m, n, k) in [
+        (2, 256, 2048),
+        (3, 33, 128),
+        (8, 9, 16),
+        (5, 8, 528),
+        (3, 20, 100),
+    ] {
+        let x = Tensor::randn(0f32, 1.0, (m + 1, k), cpu)?;
+        let w = Tensor::randn(0f32, 1.0, (n + 2, k), cpu)?;
+        let want = x
+            .narrow(0, 1, m)?
+            .matmul(&w.narrow(0, 2, n)?.t()?.contiguous()?)?;
+        let (xg, wg) = (x.to_device(dev)?, w.to_device(dev)?);
+        let got = xg.narrow(0, 1, m)?.matmul(&wg.narrow(0, 2, n)?.t()?)?;
+        let diff = (got.to_device(cpu)? - want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(diff < 1e-3, "{m} x {k} by {n}: {diff}");
+    }
+    Ok(())
+}

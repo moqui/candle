@@ -96,6 +96,39 @@ impl candle::CustomOp2 for HcNorm {
         Ok((CpuStorage::F32(y), l1.shape().clone()))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg};
+        use candle::backend::BackendStorage;
+        use candle::DType;
+        let (rows, hc, d) = l1.shape().dims3()?;
+        let dev = s1.device();
+        let n = rows * hc * d;
+        let y = metal::output(dev, n, DType::F32, "hc_norm")?;
+        let (grid, sums) = metal::rows_grid(rows * hc);
+        metal::run(
+            dev,
+            "hc_norm_f32",
+            &[
+                metal::f32_input(s1, l1, "hc_norm")?,
+                metal::f32_input(s2, l2, "hc_norm")?,
+                FusedArg::Out(&y, 0),
+                FusedArg::I32(hc as i32),
+                FusedArg::I32(d as i32),
+                FusedArg::F32(self.eps),
+            ],
+            &sums,
+            grid,
+        )?;
+        Ok((metal::storage(y, dev, n, DType::F32), l1.shape().clone()))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -192,6 +225,39 @@ impl candle::CustomOp2 for HcMix {
         Ok((CpuStorage::F32(y), Shape::from((rows, d))))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        use candle::DType;
+        let (rows, hc, d) = l1.shape().dims3()?;
+        let dev = s1.device();
+        let y = metal::output(dev, rows * d, DType::F32, "hc_mix")?;
+        metal::run(
+            dev,
+            "hc_mix_f32",
+            &[
+                metal::f32_input(s1, l1, "hc_mix")?,
+                metal::f32_input(s2, l2, "hc_mix")?,
+                FusedArg::Out(&y, 0),
+                FusedArg::I32(hc as i32),
+                FusedArg::I32(d as i32),
+            ],
+            &[],
+            FusedGrid::Threads([d, rows, 1]),
+        )?;
+        Ok((
+            metal::storage(y, dev, rows * d, DType::F32),
+            Shape::from((rows, d)),
+        ))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -286,6 +352,41 @@ impl candle::CustomOp3 for HcCombine {
                 .for_each(|(rs, yr)| row(rs, yr));
         }
         Ok((CpuStorage::F32(y), l1.shape().clone()))
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+        s3: &candle::MetalStorage,
+        l3: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        use candle::DType;
+        let (rows, hc, d) = l1.shape().dims3()?;
+        let dev = s1.device();
+        let n = rows * hc * d;
+        let y = metal::output(dev, n, DType::F32, "hc_combine")?;
+        metal::run(
+            dev,
+            "hc_combine_f32",
+            &[
+                metal::f32_input(s1, l1, "hc_combine")?,
+                metal::f32_input(s2, l2, "hc_combine")?,
+                metal::f32_input(s3, l3, "hc_combine")?,
+                FusedArg::Out(&y, 0),
+                FusedArg::I32(hc as i32),
+                FusedArg::I32(d as i32),
+                FusedArg::F32(self.scale),
+            ],
+            &[],
+            FusedGrid::Threads([d, rows * hc, 1]),
+        )?;
+        Ok((metal::storage(y, dev, n, DType::F32), l1.shape().clone()))
     }
 
     #[cfg(feature = "cuda")]

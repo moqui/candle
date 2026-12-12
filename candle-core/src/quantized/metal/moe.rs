@@ -93,7 +93,7 @@ impl QMetalStorage {
             .build()?;
         if routes != 0 {
             let shape = QuantizedMoeShape {
-                dtype: self.dtype.into(),
+                dtype: super::metal_kernel_dtype(self.dtype),
                 experts,
                 tokens,
                 selected_experts,

@@ -153,6 +153,8 @@ fn indexed_moe_formats_and_ragged_outputs_match_cpu() -> Result<()> {
         GgmlDType::Q4K,
         GgmlDType::Q5K,
         GgmlDType::Q6K,
+        GgmlDType::IQ4NL,
+        GgmlDType::IQ4XS,
         GgmlDType::F16,
         GgmlDType::F32,
     ] {

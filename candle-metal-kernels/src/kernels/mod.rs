@@ -3,6 +3,7 @@ pub mod binary;
 pub mod cast;
 pub mod convolution;
 pub mod fill;
+pub mod fused;
 pub mod indexing;
 mod macros;
 pub mod mlx_gemm;
@@ -20,10 +21,13 @@ pub use binary::{call_binary_contiguous, call_binary_strided};
 pub use cast::{call_cast_contiguous, call_cast_strided};
 pub use convolution::*;
 pub use fill::*;
+pub use fused::{call_fused, FusedArg, FusedGrid};
 pub use indexing::*;
 pub use mlx_gemm::{call_mlx_gemm, call_mlx_gemv, GemmDType};
 pub use quantized::{
-    call_quantized_get_rows, call_quantized_matmul_mm_t, call_quantized_matmul_mv_t, GgmlDType,
+    call_quantized_get_rows, call_quantized_matmul_few, call_quantized_matmul_mm_t,
+    call_quantized_matmul_moe, call_quantized_matmul_mv_seg, call_quantized_matmul_mv_t,
+    quantized_matmul_moe_kernel, quantized_matmul_mv_seg_kernel, GgmlDType, MOE_TILE_PAIRS,
 };
 pub use quantized_moe::*;
 pub use random::*;

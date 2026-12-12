@@ -65,6 +65,11 @@ impl AsRef<ComputeCommandEncoder> for ComputeCommandEncoder {
     }
 }
 
+/// Whether a grid has no threads, as over an empty tensor: there is nothing to dispatch.
+fn is_empty(grid: MTLSize) -> bool {
+    grid.width == 0 || grid.height == 0 || grid.depth == 0
+}
+
 impl ComputeCommandEncoder {
     pub fn new(
         raw: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
@@ -84,6 +89,9 @@ impl ComputeCommandEncoder {
     }
 
     pub fn dispatch_threads(&self, threads_per_grid: MTLSize, threads_per_threadgroup: MTLSize) {
+        if is_empty(threads_per_grid) {
+            return;
+        }
         self.auto_barrier();
         self.raw
             .dispatchThreads_threadsPerThreadgroup(threads_per_grid, threads_per_threadgroup)
@@ -94,6 +102,9 @@ impl ComputeCommandEncoder {
         threadgroups_per_grid: MTLSize,
         threads_per_threadgroup: MTLSize,
     ) {
+        if is_empty(threadgroups_per_grid) {
+            return;
+        }
         self.auto_barrier();
         self.raw.dispatchThreadgroups_threadsPerThreadgroup(
             threadgroups_per_grid,

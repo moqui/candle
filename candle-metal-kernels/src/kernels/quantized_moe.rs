@@ -77,6 +77,8 @@ fn format_kernels(dtype: GgmlDType) -> Result<FormatKernels, MetalKernelError> {
         GgmlDType::Q4K => entry!("q4_K", 4, 8, 4),
         GgmlDType::Q5K => entry!("q5_K", 2, 32, 4),
         GgmlDType::Q6K => entry!("q6_K", 2, 32, 2),
+        GgmlDType::IQ4NL => entry!("iq4_nl", 4, 16, 4),
+        GgmlDType::IQ4XS => entry!("iq4_xs", 4, 16, 4),
         GgmlDType::F16 => entry!("f16", 32, 1, 1),
         GgmlDType::F32 => entry!("f32", 32, 1, 1),
         GgmlDType::BF16 | GgmlDType::Q8_1 | GgmlDType::Q8K => {
@@ -159,6 +161,29 @@ pub fn call_quantized_moe(
         return Ok(());
     }
     if shape.use_vector(&format) {
+        // Short rows by segments: the block-wise kernels leave most of a simdgroup idle on a row of 2 blocks (a SwiGLU
+        // expert's down projection, 512 wide: half the time on an M1 Pro), and are the faster on longer ones.
+        let segments = super::quantized_matmul_mv_seg_kernel(shape.dtype)
+            .filter(|_| shape.input_dim < 1024 && shape.input_dim.is_multiple_of(256));
+        if let Some(name) = segments {
+            return super::call_quantized_matmul_mv_seg(
+                device,
+                ep,
+                kernels,
+                name,
+                (shape.pairs()?, shape.output_dim, shape.input_dim),
+                shape.weight_row_bytes,
+                shape.selected_experts / shape.input_slots,
+                1,
+                buffers.weights.buffer,
+                (buffers.input.buffer, buffers.input.offset_in_bytes),
+                Some((
+                    (buffers.ids.buffer, buffers.ids.offset_in_bytes),
+                    shape.experts,
+                )),
+                (buffers.output.buffer, buffers.output.offset_in_bytes),
+            );
+        }
         let pipeline = kernels.load_pipeline(device, Source::Quantized, format.vector)?;
         let encoder = ep.encoder();
         let encoder: &ComputeCommandEncoder = encoder.as_ref();
@@ -192,6 +217,10 @@ pub fn call_quantized_moe(
                 (shape.output_dim * size_of::<f32>()) as u64
             )
         );
+        let shared = super::quantized::mv_threadgroup(shape.dtype).3;
+        if shared > 0 {
+            encoder.set_threadgroup_memory_length(0, shared);
+        }
         encoder.dispatch_thread_groups(
             MTLSize {
                 width: shape.output_dim / format.output_divisor,

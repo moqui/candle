@@ -119,13 +119,19 @@ fn fused_cuda() -> Result<()> {
     run(&Device::new_cuda(0)?)
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn fused_metal() -> Result<()> {
+    run(&Device::new_metal(0)?)
+}
+
 /// The gated attention ops against plain tensor arithmetic: per-head RMS norms, NeoX rotary on the first `rot` dims,
 /// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
 fn attention(device: &Device) -> Result<()> {
     // A prompt's few tokens, and a decode step's one.
-    // An f32 cache, and on CUDA an f16 one (its keys and values rounded: to 5e-3) and an e4m3 one (3 bits of mantissa,
+    // An f32 cache, and on a GPU an f16 one (its keys and values rounded: to 5e-3) and an e4m3 one (3 bits of mantissa,
     // a relative step of 1/16: outputs within 0.04 to 0.11 of these random rows' over a few positions, to 0.2).
-    let dtypes: &[(DType, f32)] = if device.is_cuda() {
+    let dtypes: &[(DType, f32)] = if !device.is_cpu() {
         &[(DType::F32, 1e-4), (DType::F16, 5e-3), (DType::F8E4M3, 0.2)]
     } else {
         &[(DType::F32, 1e-4)]
@@ -206,12 +212,17 @@ fn attention_of(
     };
     let rope = |x: &Tensor| -> Result<Tensor> {
         // x (t, heads, d): pairs (i, i + rot/2) of the first rot dims at positions pos0 + t.
-        let pos = Tensor::arange(pos0 as u32, (pos0 + t) as u32, device)?.to_dtype(DType::F32)?;
+        // The angles' cos and sin from the CPU: Metal's fast ones are off by 1e-4 at a thousand positions.
+        let cpu = &Device::Cpu;
+        let pos = Tensor::arange(pos0 as u32, (pos0 + t) as u32, cpu)?.to_dtype(DType::F32)?;
         let angle = pos
             .unsqueeze(1)?
-            .broadcast_mul(&inv.unsqueeze(0)?)?
+            .broadcast_mul(&inv.to_device(cpu)?.unsqueeze(0)?)?
             .unsqueeze(1)?; // (t, 1, rot/2)
-        let (c, s) = (angle.cos()?, angle.sin()?);
+        let (c, s) = (
+            angle.cos()?.to_device(device)?,
+            angle.sin()?.to_device(device)?,
+        );
         let a = x.narrow(2, 0, rot / 2)?;
         let b = x.narrow(2, rot / 2, rot / 2)?;
         let ra = (a.broadcast_mul(&c)? - b.broadcast_mul(&s)?)?;
@@ -370,6 +381,12 @@ fn attention_cuda() -> Result<()> {
     attention(&Device::new_cuda(0)?)
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn attention_metal() -> Result<()> {
+    attention(&Device::new_metal(0)?)
+}
+
 /// CUDA attention's time at Qwen4's shape for a prompt of `ATTN_T` tokens (512) after `ATTN_POS0` (0):
 /// `cargo test --release -p candle-nn --features cuda --test fused attention_cuda_time -- --ignored --nocapture`.
 #[cfg(feature = "cuda")]
@@ -485,12 +502,29 @@ fn qsa_select_cuda() -> Result<()> {
     qsa_select_on(&Device::new_cuda(0)?)
 }
 
-/// QSA's fused indexer operations on CUDA against the CPU's (whose formulas Qwen4's indexer tests check): blocks pooled
-/// into the keys in place, queries normed and rotated, a few tokens' scores.
+#[cfg(feature = "metal")]
+#[test]
+fn qsa_select_metal() -> Result<()> {
+    qsa_select_on(&Device::new_metal(0)?)
+}
+
 #[cfg(feature = "cuda")]
 #[test]
 fn qsa_indexer_ops_cuda() -> Result<()> {
-    let (gpu, cpu) = (&Device::new_cuda(0)?, &Device::Cpu);
+    qsa_indexer_ops(&Device::new_cuda(0)?)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn qsa_indexer_ops_metal() -> Result<()> {
+    qsa_indexer_ops(&Device::new_metal(0)?)
+}
+
+/// QSA's fused indexer operations on a GPU against the CPU's (whose formulas Qwen4's indexer tests check): blocks
+/// pooled into the keys in place, queries normed and rotated, a few tokens' scores.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn qsa_indexer_ops(gpu: &Device) -> Result<()> {
+    let cpu = &Device::Cpu;
     let (dim, heads, rot, block) = (128usize, 4usize, 64usize, 4usize);
     let inv: Vec<f32> = (0..rot / 2)
         .map(|i| (1.0 / 10_000_000f64.powf((2 * i) as f64 / rot as f64)) as f32)
@@ -587,14 +621,12 @@ fn top_k_cpu() -> Result<()> {
     top_k_on(&Device::Cpu)
 }
 
-#[cfg(feature = "cuda")]
-#[test]
-fn top_k_cuda() -> Result<()> {
-    let device = Device::new_cuda(0)?;
-    top_k_on(&device)?;
-    // the time a vocabulary's rows take
+/// The top k on a GPU, and the time a vocabulary's rows take.
+#[cfg(any(feature = "cuda", feature = "metal"))]
+fn top_k_gpu(device: &Device) -> Result<()> {
+    top_k_on(device)?;
     for (r, k) in [(1usize, 20usize), (3, 20), (3, 300), (3, 1500)] {
-        let x = Tensor::rand(-15f32, 15.0, (r, 248_320), &device)?;
+        let x = Tensor::rand(-15f32, 15.0, (r, 248_320), device)?;
         candle_nn::fused::top_k(&x, k, &[])?;
         device.synchronize()?;
         let started = std::time::Instant::now();
@@ -607,5 +639,58 @@ fn top_k_cuda() -> Result<()> {
             started.elapsed().as_secs_f64() * 1e4
         );
     }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn top_k_cuda() -> Result<()> {
+    top_k_gpu(&Device::new_cuda(0)?)
+}
+
+#[cfg(feature = "metal")]
+#[test]
+fn top_k_metal() -> Result<()> {
+    top_k_gpu(&Device::new_metal(0)?)
+}
+
+/// Every e4m3 code read on Metal, and values written to it (ties, subnormals, past its range), as float8 has them.
+#[cfg(feature = "metal")]
+#[test]
+fn e4m3_casts_metal() -> Result<()> {
+    use float8::F8E4M3;
+    let (gpu, cpu) = (&Device::new_metal(0)?, &Device::Cpu);
+    // Not its two NaN codes: the cache's writes saturate and never make one.
+    let codes: Vec<F8E4M3> = (0..=255u8)
+        .filter(|b| b & 0x7f != 0x7f)
+        .map(F8E4M3::from_bits)
+        .collect();
+    let want: Vec<f32> = codes.iter().map(|c| c.to_f32()).collect();
+    let on_gpu = Tensor::new(codes.as_slice(), gpu)?;
+    for dtype in [DType::F32, DType::F16] {
+        let got = on_gpu
+            .to_dtype(dtype)?
+            .to_device(cpu)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        assert_eq!(got, want, "{dtype:?}");
+    }
+    let mut values = want.clone();
+    // Between each two neighbours, the middle and to both sides of it.
+    let mut sorted = want.clone();
+    sorted.sort_by(f32::total_cmp);
+    for w in sorted.windows(2) {
+        let mid = (w[0] + w[1]) / 2.0;
+        values.extend([mid, mid * 0.999, mid * 1.001]);
+    }
+    let x = Tensor::new(values.as_slice(), gpu)?.to_dtype(DType::F8E4M3)?;
+    let got = x.to_vec1::<F8E4M3>()?;
+    for (v, g) in values.iter().zip(&got) {
+        let want = F8E4M3::from_f32(*v);
+        assert_eq!(g.to_f32(), want.to_f32(), "{v}");
+    }
+    let x = Tensor::new(&[500f32, -1e6, 449.0], gpu)?.to_dtype(DType::F8E4M3)?;
+    let got: Vec<f32> = x.to_vec1::<F8E4M3>()?.iter().map(|v| v.to_f32()).collect();
+    assert_eq!(got, [448.0, -448.0, 448.0]);
     Ok(())
 }

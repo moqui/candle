@@ -112,6 +112,16 @@ impl EntryState {
     }
 }
 
+impl Drop for EntryState {
+    /// An encoder still open (work queued and never read, or an operation that failed on the way) is ended: Metal
+    /// aborts the process for one released without it.
+    fn drop(&mut self) {
+        if let Some(encoder) = self.current_encoder.take() {
+            encoder.end_encoding();
+        }
+    }
+}
+
 pub struct Commands {
     state: Mutex<EntryState>,
     compute_count: AtomicUsize,
