@@ -42,6 +42,15 @@ fn lists_devices() -> Result<()> {
     for (i, d) in devices.iter().enumerate() {
         assert_eq!(d.ordinal, i);
         assert!(!d.name.is_empty());
+        if let Some(pci) = &d.pci_address {
+            // domain:bus:device.function, as sysfs and lspci write it.
+            let parts: Vec<&str> = pci.split([':', '.']).collect();
+            assert_eq!(
+                parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+                [4, 2, 2, 1],
+                "{pci}"
+            );
+        }
     }
     // Discrete GPUs first, software devices last.
     let ranks: Vec<u32> = devices
@@ -250,18 +259,18 @@ fn dense_ops_run_natively() -> Result<()> {
 #[test]
 fn ops_without_kernels_fall_back() -> Result<()> {
     let device = dev()?;
-    let before = vulkan::fallback_count("matmul");
-    let a_c = Tensor::arange(0f32, 12., &Device::Cpu)?.reshape((3, 4))?;
-    let b_c = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((4, 2))?;
+    // max_pool2d, an op of the backend without a kernel yet. (Products have kernels, and the
+    // product tests check that none falls back, so this test leaves them alone.)
+    let before = vulkan::fallback_count("max_pool2d");
+    let a_c = Tensor::arange(0f64, 32., &Device::Cpu)?.reshape((1, 2, 4, 4))?;
     let a = a_c.to_device(&device)?;
-    let b = b_c.to_device(&device)?;
-    let m = a.matmul(&b)?;
-    assert!(m.device().same_device(&device));
-    agree(&a_c.matmul(&b_c)?, &m, 0.)?;
-    assert!(vulkan::fallback_count("matmul") > before);
+    let p = a.max_pool2d(2)?;
+    assert!(p.device().same_device(&device));
+    agree(&a_c.max_pool2d(2)?, &p, 0.)?;
+    assert!(vulkan::fallback_count("max_pool2d") > before);
     assert!(vulkan::fallback_counts()
         .iter()
-        .any(|(op, n)| *op == "matmul" && *n > 0));
+        .any(|(op, n)| *op == "max_pool2d" && *n > 0));
 
     // So does conv1d, another op of the backend without a kernel yet.
     let before = vulkan::fallback_count("conv1d");
@@ -273,15 +282,12 @@ fn ops_without_kernels_fall_back() -> Result<()> {
     agree(&x_c.conv1d(&k_c, 0, 1, 1, 1)?, &y, 1e-6)?;
     assert!(vulkan::fallback_count("conv1d") > before);
 
-    // An f64 product falls back; an f64 copy does not need to (it only moves 64-bit elements).
-    let d = a_c.to_dtype(DType::F64)?.to_device(&device)?;
-    agree(
-        &a_c.to_dtype(DType::F64)?.t()?.contiguous()?,
-        &d.t()?.contiguous()?,
-        0.,
-    )?;
-    let d_c = a_c.to_dtype(DType::F64)?;
-    agree(&d_c.matmul(&d_c.t()?)?, &d.matmul(&d.t()?)?, 0.)?;
+    // An f64 copy does not need to fall back (it only moves 64-bit elements).
+    let before = vulkan::fallback_count("copy_strided_src");
+    let a_c = a_c.reshape((8, 4))?;
+    let a = a.reshape((8, 4))?;
+    agree(&a_c.t()?.contiguous()?, &a.t()?.contiguous()?, 0.)?;
+    assert_eq!(vulkan::fallback_count("copy_strided_src"), before);
     Ok(())
 }
 
@@ -534,6 +540,10 @@ fn seeded_random_numbers_repeat() -> Result<()> {
 #[test]
 fn ids_of_every_kind() -> Result<()> {
     let device = dev()?;
+    let before = [
+        vulkan::fallback_count("index_select"),
+        vulkan::fallback_count("gather"),
+    ];
     let src = Tensor::arange(0u32, 24, &Device::Cpu)?.reshape((4, 6))?;
     let sel = Tensor::new(&[3u32, 0, 2, 2, 1], &Device::Cpu)?;
     let gat = Tensor::new(
@@ -569,6 +579,12 @@ fn ids_of_every_kind() -> Result<()> {
             )?;
         }
     }
+    // Every case ran its kernel, none on the CPU.
+    let after = [
+        vulkan::fallback_count("index_select"),
+        vulkan::fallback_count("gather"),
+    ];
+    assert_eq!(before, after);
     Ok(())
 }
 
@@ -688,7 +704,10 @@ fn in_place_fallback_is_ordered() -> Result<()> {
     let ids = Tensor::new(&[[2u32, 0, 1, 2]], &Device::Cpu)?;
     let src = Tensor::new(&[[1f32, 2., 3., 4.]], &Device::Cpu)?;
     c.scatter_set(&ids, &src, 0)?;
+    let before = vulkan::fallback_count("scatter_set");
     g.scatter_set(&ids.to_device(&device)?, &src.to_device(&device)?, 0)?;
+    // It did run on the CPU (else this test shows nothing of the round trip's order).
+    assert!(vulkan::fallback_count("scatter_set") > before);
     // ...then device ops on its result.
     agree(&(&c * 2.)?.sum_keepdim(0)?, &(&g * 2.)?.sum_keepdim(0)?, 0.)?;
     agree(&c, &g, 0.)?;
@@ -710,5 +729,276 @@ fn powf_keeps_the_sign_of_negative_zero() -> Result<()> {
     for e in [3., 2., -1., -2., 0.5, 0.] {
         agree(&c.powf(e)?, &g.powf(e)?, 1e-6)?;
     }
+    Ok(())
+}
+
+/// powf's cases where GPUs' pow (exp2(y * log2(x)) on most) gives NaN and Rust gives 1: 1 and -1 to
+/// an infinite power, 1 to NaN, and anything to the power 0.
+#[test]
+fn powf_of_one_and_infinity() -> Result<()> {
+    let device = dev()?;
+    let xs = [
+        1f32,
+        -1.,
+        2.,
+        0.5,
+        -2.,
+        -0.5,
+        f32::INFINITY,
+        f32::NAN,
+        0.,
+        -0.,
+    ];
+    let c = Tensor::new(&xs, &Device::Cpu)?;
+    let g = c.to_device(&device)?;
+    for e in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0., 1., -0.] {
+        let want = c.powf(e)?.to_vec1::<f32>()?;
+        let got = g.powf(e)?.to_vec1::<f32>()?;
+        for (i, (w, v)) in want.iter().zip(&got).enumerate() {
+            let same = (w.is_nan() && v.is_nan()) || w == v;
+            assert!(same, "{}^{e}: cpu {w}, vulkan {v}", xs[i]);
+        }
+    }
+    Ok(())
+}
+
+/// A tensor larger than the device's largest buffer fails, naming the limit that applies.
+#[test]
+fn over_limit_allocation_names_the_limit() -> Result<()> {
+    let device = dev()?;
+    let err = Tensor::zeros(1usize << 32, DType::U8, &device)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        [
+            "maxBufferSize",
+            "maxStorageBufferRange",
+            "maxMemoryAllocationSize"
+        ]
+        .iter()
+        .any(|l| err.contains(l)),
+        "{err}"
+    );
+    assert!(err.contains("256"), "{err}");
+    Ok(())
+}
+
+/// Values in [-1, 1) from a seed, the same on every run.
+fn pseudo_random(shape: &[usize], seed: u64) -> Result<Tensor> {
+    let n: usize = shape.iter().product();
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let v: Vec<f32> = (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.
+        })
+        .collect();
+    Tensor::from_vec(v, shape, &Device::Cpu)
+}
+
+/// A product on the device against the CPU's in f32 of the same (rounded) values, rounded once to
+/// the dtype: the device accumulates in f32 and rounds once.
+fn product_agrees(lhs: &Tensor, rhs: &Tensor, device: &Device, what: &str) -> Result<()> {
+    let dtype = lhs.dtype();
+    // The CPU takes fewer layouts (and at most two batch dimensions): its operands are made
+    // contiguous, with their batch dimensions in one.
+    let rank = lhs.rank();
+    let (m, k, n) = (lhs.dim(rank - 2)?, lhs.dim(rank - 1)?, rhs.dim(rank - 1)?);
+    let b: usize = lhs.dims()[..rank - 2].iter().product();
+    let want = lhs
+        .to_dtype(DType::F32)?
+        .contiguous()?
+        .reshape((b, m, k))?
+        .matmul(&rhs.to_dtype(DType::F32)?.contiguous()?.reshape((b, k, n))?)?
+        .to_dtype(dtype)?
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    let got = lhs.to_device(device)?.matmul(&rhs.to_device(device)?)?;
+    assert_eq!(got.dtype(), dtype, "{what}");
+    let got = got
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    assert_eq!(want.len(), got.len(), "{what}");
+    // f32: the order of the sums; f16 and bf16: one rounding either side of the exact sum.
+    let tol = match dtype {
+        DType::F32 => 1e-5,
+        DType::F16 => 2e-3,
+        _ => 1.6e-2,
+    };
+    for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+        assert!(
+            (w - g).abs() <= tol * w.abs().max(1.0),
+            "{what} {dtype:?}: element {i}: want {w}, vulkan {g}"
+        );
+    }
+    Ok(())
+}
+
+/// Products of every shape class (one row and one column on the matrix-vector kernel, small,
+/// medium and large tiles on the tiled one, sides that are no multiple of a tile, k of 1 and 0) in
+/// f32, f16 and bf16, with each operand contiguous or transposed, run natively.
+#[test]
+fn products_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let before = vulkan::fallback_count("matmul");
+    let shapes = [
+        (1, 64, 100),
+        (100, 64, 1),
+        (1, 1, 1),
+        (3, 4, 2),
+        (33, 17, 65),
+        (64, 64, 64),
+        (130, 96, 128),
+        (200, 300, 150),
+        (5, 1, 7),
+        (4, 0, 3),
+    ];
+    for (si, &(m, k, n)) in shapes.iter().enumerate() {
+        let a = pseudo_random(&[m, k], si as u64)?;
+        let b = pseudo_random(&[k, n], 100 + si as u64)?;
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let (a, b) = (a.to_dtype(dtype)?, b.to_dtype(dtype)?);
+            let what = format!("({m}, {k}) x ({k}, {n})");
+            product_agrees(&a, &b, &device, &what)?;
+            // Transposed operands, as a linear layer's weight is.
+            let at = a.t()?.contiguous()?.t()?;
+            let bt = b.t()?.contiguous()?.t()?;
+            product_agrees(&at, &b, &device, &format!("{what}, lhs transposed"))?;
+            product_agrees(&a, &bt, &device, &format!("{what}, rhs transposed"))?;
+            product_agrees(&at, &bt, &device, &format!("{what}, both transposed"))?;
+        }
+    }
+    // A product large enough for the large cooperative tile (64 workgroups of 128 x 128), with
+    // the rhs contiguous and transposed as a weight is.
+    let a = pseudo_random(&[1024, 64], 50)?;
+    let b = pseudo_random(&[64, 1024], 51)?;
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let (a, b) = (a.to_dtype(dtype)?, b.to_dtype(dtype)?);
+        product_agrees(&a, &b, &device, "(1024, 64) x (64, 1024)")?;
+        let bt = b.t()?.contiguous()?.t()?;
+        product_agrees(&a, &bt, &device, "(1024, 64) x (64, 1024), rhs transposed")?;
+    }
+    assert_eq!(vulkan::fallback_count("matmul"), before);
+    Ok(())
+}
+
+/// Batched products: contiguous batches, broadcast ones (a stride of 0), batches as attention has
+/// them (a transposed key), batch dimensions that merge into two groups, and ones that do not
+/// (copied contiguous first).
+#[test]
+fn batched_products_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let before = vulkan::fallback_count("matmul");
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let a = pseudo_random(&[2, 3, 37, 24], 1)?.to_dtype(dtype)?;
+        let b = pseudo_random(&[2, 3, 24, 70], 2)?.to_dtype(dtype)?;
+        product_agrees(&a, &b, &device, "contiguous batches")?;
+        // A weight shared by every batch: broadcast_matmul's stride 0.
+        let w = pseudo_random(&[24, 70], 3)?.to_dtype(dtype)?;
+        let wb = w.broadcast_as((2, 3, 24, 70))?;
+        product_agrees(&a, &wb, &device, "a broadcast rhs")?;
+        // One row per batch with a shared weight (a decode step of several sequences), and
+        // sequences of a strided batch (a narrowed one, whose rows do not follow on).
+        let rows = pseudo_random(&[6, 1, 24], 11)?.to_dtype(dtype)?;
+        let w6 = w.broadcast_as((6, 24, 70))?;
+        product_agrees(&rows, &w6, &device, "one row per batch, a broadcast rhs")?;
+        let wide = pseudo_random(&[2, 3, 40, 24], 12)?.to_dtype(dtype)?;
+        product_agrees(
+            &wide.narrow(2, 1, 37)?,
+            &wb,
+            &device,
+            "a strided batch, a broadcast rhs",
+        )?;
+        // Attention: q (b, h, t, d) x k^T, then the weights x v.
+        let q = pseudo_random(&[2, 4, 9, 16], 4)?.to_dtype(dtype)?;
+        let kk = pseudo_random(&[2, 4, 9, 16], 5)?.to_dtype(dtype)?;
+        let v = pseudo_random(&[2, 4, 9, 16], 6)?.to_dtype(dtype)?;
+        product_agrees(&q, &kk.t()?, &device, "q x k^T")?;
+        product_agrees(&q.narrow(2, 8, 1)?, &kk.t()?, &device, "one query row")?;
+        let att = pseudo_random(&[2, 4, 9, 9], 7)?.to_dtype(dtype)?;
+        product_agrees(&att, &v, &device, "weights x v")?;
+        // Heads in the middle (b, t, h, d) transposed to (b, h, t, d): batch strides that do not
+        // merge, two groups.
+        let x = pseudo_random(&[2, 9, 4, 16], 8)?.to_dtype(dtype)?;
+        let xt = x.transpose(1, 2)?;
+        product_agrees(&xt, &kk.t()?, &device, "transposed heads")?;
+        // Three batch dimensions that do not merge: copied first.
+        let y = pseudo_random(&[2, 2, 3, 5, 6], 9)?.to_dtype(dtype)?;
+        let yp = y.permute((0, 2, 1, 3, 4))?;
+        let z = pseudo_random(&[2, 3, 2, 6, 4], 10)?.to_dtype(dtype)?;
+        product_agrees(&yp, &z, &device, "batch dimensions that do not merge")?;
+    }
+    // More batches than one dispatch takes (65535 along z), on the tiled and the matrix-vector
+    // kernels.
+    let many = 65535 + 3;
+    let a = pseudo_random(&[many, 2, 3], 13)?;
+    let b = pseudo_random(&[many, 3, 2], 14)?;
+    product_agrees(&a, &b, &device, "65538 batches")?;
+    product_agrees(
+        &a.narrow(1, 0, 1)?.contiguous()?,
+        &b,
+        &device,
+        "65538 batches of a row",
+    )?;
+    assert_eq!(vulkan::fallback_count("matmul"), before);
+    Ok(())
+}
+
+/// f64 to f32 and back on the device, as Rust's `as` casts: rounding to nearest even (ties both
+/// ways), f32's subnormals and its overflow to infinity, f64's subnormals to zero, NaN and the
+/// infinities. To f16 and bf16 an f64 still goes through the CPU, which rounds once.
+#[test]
+fn f64_casts_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let one_ulp = f64::from(f32::EPSILON);
+    let values = [
+        0.,
+        -0.,
+        1.,
+        -2.5,
+        std::f64::consts::PI,
+        1. + one_ulp / 2.,         // a tie, to the even 1
+        1. + 3. * one_ulp / 2.,    // a tie, to the even 1 + 2 ulp
+        1. + one_ulp / 2. + 1e-12, // past the tie
+        f64::from(f32::MAX) * 1.5, // to infinity
+        -f64::from(f32::MAX),
+        f64::from(f32::MIN_POSITIVE),
+        f64::from(f32::MIN_POSITIVE) / 3., // an f32 subnormal
+        1.4e-45,                           // f32's least subnormal
+        7e-46,                             // under half of it: zero
+        -1e-310,                           // an f64 subnormal: -0
+        1e300,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let c = Tensor::new(&values, &Device::Cpu)?;
+    let g = c.to_device(&device)?;
+    let before = vulkan::fallback_count("to_dtype");
+    let to32 = g.to_dtype(DType::F32)?;
+    let want32 = c.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+    let got32 = to32.to_vec1::<f32>()?;
+    for (i, (w, v)) in want32.iter().zip(&got32).enumerate() {
+        assert!(
+            w.to_bits() == v.to_bits() || (w.is_nan() && v.is_nan()),
+            "{} as f32: cpu {w:e}, vulkan {v:e}",
+            values[i]
+        );
+    }
+    // And back, exactly, f32's subnormals included.
+    let back = to32.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+    for (i, (w, v)) in want32.iter().zip(&back).enumerate() {
+        assert!(
+            f64::from(*w).to_bits() == v.to_bits() || (w.is_nan() && v.is_nan()),
+            "{} as f32 as f64: {v:e}",
+            values[i]
+        );
+    }
+    assert_eq!(vulkan::fallback_count("to_dtype"), before);
     Ok(())
 }

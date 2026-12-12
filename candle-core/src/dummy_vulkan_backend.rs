@@ -270,8 +270,17 @@ impl crate::backend::BackendDevice for VulkanDevice {
 }
 
 pub use crate::vulkan_shared::{
-    fallback_count, fallback_counts, reset_fallback_counts, VulkanDeviceInfo, VulkanDeviceType,
+    fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
+    VulkanDeviceType,
 };
+
+/// Names the Vulkan pipeline cache file; without the `vulkan` feature, nothing to do.
+pub fn set_pipeline_cache_path(_: Option<std::path::PathBuf>) {}
+
+/// Writes the Vulkan pipeline caches; without the `vulkan` feature, nothing to do.
+pub fn save_pipeline_caches() -> Result<()> {
+    Ok(())
+}
 
 /// The Vulkan devices; without the `vulkan` feature, an error.
 pub fn list_devices() -> Result<Vec<VulkanDeviceInfo>> {

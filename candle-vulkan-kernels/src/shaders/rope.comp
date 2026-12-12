@@ -1,0 +1,75 @@
+#version 450
+// Rotary embeddings as candle-nn has them, an invocation to a pair of elements, computed in f32: MODE 0 rope_i (the
+// pair is two neighbors), 1 rope (the two halves of the last dimension; x of (b, h, t, d)) and 2 rope_thd (the same on
+// x of (b, t, h, d)). cos and sin are (t, d / 2), or (b, t, d / 2) with stride_b set to the elements of one batch of
+// x. The index arithmetic is candle's CUDA kernels' (candle-kernels' reduce.cu). Every operand is contiguous;
+// elements are f32, f16 or bf16 (A_KIND, D_KIND), all of one kind. Written for candle.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0;
+
+layout(push_constant) uniform Params {
+    uint pairs; // the elements of x over 2
+    uint td;    // t * d
+    uint d;
+    uint h;
+    uint t;
+    uint stride_b;
+    uint x_off;
+    uint cos_off;
+    uint sin_off;
+} p;
+
+layout(binding = 0) readonly buffer X { A_T x[]; };
+layout(binding = 1) readonly buffer Cos { A_T cs[]; };
+layout(binding = 2) readonly buffer Sin { A_T sn[]; };
+layout(binding = 3) writeonly buffer D { D_T d[]; };
+
+void main() {
+    const uint idx = global_index();
+    if (idx >= p.pairs) {
+        return;
+    }
+    const uint half_d = p.d / 2;
+    uint i1;
+    uint i2;
+    uint ics;
+    if (MODE == 0) {
+        i1 = 2 * idx;
+        i2 = i1 + 1;
+        ics = idx % (p.td / 2);
+        if (p.stride_b > 0) {
+            ics += (2 * idx / p.stride_b) * (p.td / 2);
+        }
+    } else if (MODE == 1) {
+        const uint i_bh = idx / (p.td / 2);
+        const uint i_td = idx - (p.td / 2) * i_bh;
+        const uint i_t = i_td / half_d;
+        const uint i_d = i_td - half_d * i_t;
+        i1 = i_bh * p.td + i_t * p.d + i_d;
+        i2 = i1 + half_d;
+        ics = i_t * half_d + i_d;
+        if (p.stride_b > 0) {
+            ics += (2 * idx / p.stride_b) * (p.td / 2);
+        }
+    } else {
+        const uint i_bth = idx / half_d;
+        const uint i_d = idx - half_d * i_bth;
+        const uint i_t = (i_bth / p.h) % p.t;
+        i1 = i_bth * p.d + i_d;
+        i2 = i1 + half_d;
+        ics = i_t * half_d + i_d;
+        if (p.stride_b > 0) {
+            ics += (2 * idx / p.stride_b) * (p.t * p.d / 2);
+        }
+    }
+    const float c = A_LOAD(cs[p.cos_off + ics]);
+    const float s = A_LOAD(sn[p.sin_off + ics]);
+    const float x1 = A_LOAD(x[p.x_off + i1]);
+    const float x2 = A_LOAD(x[p.x_off + i2]);
+    d[i1] = D_STORE(x1 * c - x2 * s);
+    d[i2] = D_STORE(x1 * s + x2 * c);
+}

@@ -17,7 +17,7 @@ layout(push_constant) uniform Params {
     uint src_off;
     uint ids_off;
     uint ids_stride; // index_select: the ids' stride (they are one-dimensional)
-    uint zero;       // always 0, read at run time (see zero())
+    uint zero;       // always 0, read at run time (see ZERO below)
 } p;
 
 layout(binding = 0) readonly buffer A { E_T a[]; };

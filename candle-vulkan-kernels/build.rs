@@ -22,6 +22,11 @@ const NEEDS_INT16: u32 = 32;
 const NEEDS_FLOAT16: u32 = 64;
 const NEEDS_FLOAT64: u32 = 128;
 const NEEDS_SUBGROUP_BASIC: u32 = 256;
+const NEEDS_SUBGROUP_EXTENDED_TYPES: u32 = 512;
+const NEEDS_COOPMAT: u32 = 1024;
+const NEEDS_MEMORY_MODEL: u32 = 2048;
+const NEEDS_BF16: u32 = 4096;
+const NEEDS_BF16_COOPMAT: u32 = 8192;
 
 /// The typed kinds: (name, the shaders' K_ constant).
 const KINDS: &[(&str, &str)] = &[
@@ -167,6 +172,65 @@ fn variants() -> Vec<Variant> {
             );
         }
     }
+    // f64 casts to and from f32 (model scripts make f64 scalars and tables and cast them): f64's bits converted in
+    // integer arithmetic. Not to f16 or bf16, which would round twice where the CPU rounds once.
+    v.push(
+        Variant::new("unary_f64_f32".into(), "unary.comp")
+            .define("A_KIND=K_F64")
+            .define("D_KIND=K_F32")
+            .need(EXT_INT64),
+    );
+    v.push(
+        Variant::new("unary_f32_f64".into(), "unary.comp")
+            .define("A_KIND=K_F32")
+            .define("D_KIND=K_F64"),
+    );
+    // Products: the tiled one and the matrix-vector one in each float kind, and the cooperative matrix
+    // one in f16 and bf16.
+    for &(a, ak) in &KINDS[..3] {
+        // f16 operands are read as float16_t (NATIVE_F16), which needs only 16-bit storage.
+        for (name, source) in [("matmul", "matmul.comp"), ("gemv", "gemv.comp")] {
+            v.push(
+                Variant::new(format!("{name}_{a}"), source)
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define("NATIVE_F16")
+                    .need(kind_needs(a)),
+            );
+        }
+        // The ops of candle-nn's custom ops: softmax, the norms and rotary embeddings.
+        for (name, define) in [
+            ("softmax", "SOFTMAX"),
+            ("rms_norm", "RMS_NORM"),
+            ("layer_norm", "LAYER_NORM"),
+        ] {
+            v.push(
+                Variant::new(format!("{name}_{a}"), "rows.comp")
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define(define)
+                    .define("NATIVE_F16")
+                    .need(kind_needs(a)),
+            );
+        }
+        v.push(
+            Variant::new(format!("rope_{a}"), "rope.comp")
+                .define(format!("A_KIND={ak}"))
+                .define(format!("D_KIND={ak}"))
+                .define("NATIVE_F16")
+                .need(kind_needs(a)),
+        );
+        if a != "f32" {
+            v.push(
+                Variant::new(format!("matmul_cm_{a}"), "matmul.comp")
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define("COOPMAT")
+                    .define("NATIVE_F16")
+                    .need(kind_needs(a)),
+            );
+        }
+    }
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {
             k.defines.push("NEED_8BIT".into());
@@ -263,8 +327,17 @@ fn capabilities(spirv: &[u8]) -> Result<Vec<u32>, String> {
         if count == 0 {
             return Err(format!("a zero-length instruction at word {i}"));
         }
+        if i + count > words.len() {
+            return Err(format!(
+                "the instruction at word {i} ({count} words) runs past the module's end ({} words)",
+                words.len()
+            ));
+        }
         // OpCapability: one operand, the capability.
-        if opcode == 17 && i + 1 < words.len() {
+        if opcode == 17 {
+            if count < 2 {
+                return Err(format!("an OpCapability without its operand at word {i}"));
+            }
             caps.push(words[i + 1]);
         }
         i += count;
@@ -273,7 +346,10 @@ fn capabilities(spirv: &[u8]) -> Result<Vec<u32>, String> {
 }
 
 /// The `needs` bits for a module's capabilities. A capability not listed here stops the build, so
-/// that a shader cannot come to need a device feature the backend does not check for.
+/// that a shader cannot come to need a device feature the backend does not check for. Subgroup
+/// arithmetic on an 8-, 16- or 64-bit integer type or on f16 (GroupNonUniformArithmetic with Int8,
+/// Int16, Int64 or Float16) also needs `shaderSubgroupExtendedTypes`: the module cannot say which
+/// types its subgroup operations take, so a module with both is taken to need it.
 fn needs_of(caps: &[u32]) -> Result<u32, String> {
     let mut needs = 0;
     for &cap in caps {
@@ -288,8 +364,16 @@ fn needs_of(caps: &[u32]) -> Result<u32, String> {
             63 => NEEDS_SUBGROUP_ARITHMETIC, // GroupNonUniformArithmetic
             4433 => NEEDS_16BIT,             // StorageBuffer16BitAccess
             4448 => NEEDS_8BIT,              // StorageBuffer8BitAccess
+            5116 => NEEDS_BF16,              // BFloat16TypeKHR
+            5118 => NEEDS_BF16_COOPMAT,      // BFloat16CooperativeMatrixKHR
+            5345 => NEEDS_MEMORY_MODEL,      // VulkanMemoryModel
+            6022 => NEEDS_COOPMAT,           // CooperativeMatrixKHR
             other => return Err(format!("the SPIR-V capability {other} has no device check")),
         };
+    }
+    let extended = NEEDS_INT8 | NEEDS_INT16 | NEEDS_INT64 | NEEDS_FLOAT16;
+    if needs & NEEDS_SUBGROUP_ARITHMETIC != 0 && needs & extended != 0 {
+        needs |= NEEDS_SUBGROUP_EXTENDED_TYPES;
     }
     Ok(needs)
 }

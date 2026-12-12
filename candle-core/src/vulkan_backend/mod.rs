@@ -19,15 +19,35 @@
 //!
 //! # Limits
 //!
-//! - **Tensor size.** A tensor is one storage buffer, bound whole, so it can be no larger than the
-//!   device's `maxStorageBufferRange`: 4 GiB less one byte on NVIDIA and RADV, 128 MiB on
-//!   lavapipe. Allocating a larger one fails with an error naming the limit. Splitting the binding,
-//!   or keeping such tensors on the host, is for a later version.
+//! - **Tensor size.** A tensor is one buffer in one allocation, bound whole as a storage buffer, so
+//!   its size rounded up to 256 bytes can be no larger than the least of the device's
+//!   `maxBufferSize`, `maxStorageBufferRange` and `maxMemoryAllocationSize`: 4 GiB less a few bytes
+//!   on NVIDIA and RADV, 128 MiB on lavapipe. Allocating a larger one fails with an error naming
+//!   the limit. Splitting the binding, or keeping such tensors on the host, is for a later version.
 //! - **Offsets and counts** are 32-bit in the kernels; an op past that runs on the CPU.
-//! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32);
-//!   copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
+//! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32), and
+//!   cast f64 to and from f32; copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
 //!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
 //!   used, and its ops run on the CPU.
+//!
+//! # Products
+//!
+//! `matmul` in f32, f16 and bf16 runs on a tiled kernel ported from ggml-vulkan's `mul_mm`, with
+//! `VK_KHR_cooperative_matrix` for f16 and bf16 where the device has it (and, for bf16,
+//! `VK_KHR_shader_bfloat16`), or for one row or one column on a matrix-vector kernel; every form
+//! accumulates in f32 and reads its operands by their strides, transposed and broadcast ones
+//! included. What a device offers, its cooperative matrix shapes among it, is logged at `tracing`'s
+//! debug level when it opens.
+//!
+//! # Errors
+//!
+//! An op's commands run after it returns, when their batch is submitted. If a submission fails (or
+//! the device is lost while work is pending), the results of the ops in it are not there: the op
+//! whose recording submitted the batch gets the error, and the device is marked lost, so that every
+//! later op on it, and every read, fails too rather than see stale data (as CUDA's errors are
+//! sticky). The process must open the device again, which it can only do by restarting: a known
+//! limit, as devices live as long as the process, so a long-lived one (a server's ML helper) keeps
+//! failing on that device until it restarts.
 //!
 //! # Where results differ from the CPU's
 //!
@@ -42,13 +62,15 @@
 //!
 //! # The pipeline cache
 //!
-//! Pipelines are built when first used. Where `CANDLE_VULKAN_PIPELINE_CACHE` names a file, the
-//! driver's pipeline cache is loaded from it when the device is opened (if it was written by the
-//! same device and driver) and written back at a sync point (a read to the host, `synchronize`)
-//! when pipelines were built since it was last written and at least 2 s have passed since then.
-//! Pipelines built after the last sync point are written only by
-//! [`VulkanDevice::save_pipeline_cache`], which a program should call when it shuts down. Device
-//! `n` past the first uses the file name with `.n` added. lavapipe keeps no pipeline cache.
+//! Pipelines are built when first used. Where [`set_pipeline_cache_path`] or else
+//! `CANDLE_VULKAN_PIPELINE_CACHE` names a file, the driver's pipeline cache is loaded from it when
+//! the device is opened, or when the path is set for a device already open (if it was written by
+//! the same device and driver), and written back at a sync point (a read to the host,
+//! `synchronize`) when pipelines were built since it was last written and at least 2 s have passed
+//! since then. Pipelines built after the last sync point are written only by
+//! [`VulkanDevice::save_pipeline_cache`] or [`save_pipeline_caches`], which a program should call
+//! when it shuts down. Device `n` past the first uses the file name with `.n` added. lavapipe keeps
+//! no pipeline cache.
 //!
 //! # Validation
 //!
@@ -69,20 +91,23 @@
 //! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
 
 mod device;
+mod matmul;
 mod memory;
+mod nn;
 
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
-use crate::vulkan_shared::note_fallback;
 use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape};
 use device::{Buffer, DeviceInner};
 use memory::MemKind;
 use std::sync::Arc;
 
 pub use crate::vulkan_shared::{
-    fallback_count, fallback_counts, reset_fallback_counts, VulkanDeviceInfo, VulkanDeviceType,
+    fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
+    VulkanDeviceType,
 };
-pub use device::list_devices;
+pub use device::{list_devices, save_pipeline_caches, set_pipeline_cache_path};
+pub use nn::RopeKind;
 
 /// The most dimensions a kernel takes after merging (the shaders' MAX_DIMS).
 const MAX_DIMS: usize = 6;
@@ -123,11 +148,18 @@ impl VulkanDevice {
         self.inner.reserved_bytes()
     }
 
-    /// Writes the pipeline cache to the file `CANDLE_VULKAN_PIPELINE_CACHE` names, if it names one
-    /// (with `.N` added for device N past the first). The backend also writes it at sync points
-    /// after new pipelines were built.
+    /// Writes the pipeline cache to its file ([`set_pipeline_cache_path`]'s, else the one
+    /// `CANDLE_VULKAN_PIPELINE_CACHE` names, with `.N` added for device N past the first), if it has
+    /// one. The backend also writes it at sync points after new pipelines were built.
     pub fn save_pipeline_cache(&self) -> Result<()> {
         self.inner.save_pipeline_cache()
+    }
+
+    /// Sets the least time between two writes of the pipeline cache at sync points (2 s unless
+    /// set). For tests, which cannot rely on timing.
+    #[doc(hidden)]
+    pub fn set_pipeline_cache_save_interval(&self, interval: std::time::Duration) {
+        self.inner.set_cache_save_interval(interval)
     }
 
     fn alloc_storage(&self, count: usize, dtype: DType) -> Result<VulkanStorage> {
@@ -190,6 +222,8 @@ fn kind(dtype: DType) -> Option<&'static str> {
         DType::U8 => Some("u8"),
         DType::U32 => Some("u32"),
         DType::I64 => Some("i64"),
+        // Casts to and from f32 only.
+        DType::F64 => Some("f64"),
         _ => None,
     }
 }
@@ -408,6 +442,7 @@ fn unary_code(name: &str) -> Option<u32> {
 const OP_AFFINE: u32 = 20;
 const OP_ELU: u32 = 21;
 const OP_POWF: u32 = 22;
+const OP_SIGMOID: u32 = 23;
 
 fn binary_code(name: &str) -> Option<u32> {
     Some(match name {
@@ -1168,6 +1203,9 @@ impl BackendStorage for VulkanStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
+        if let Some(s) = self.matmul_native(rhs, bmnk, lhs_l, rhs_l)? {
+            return Ok(s);
+        }
         self.fallback2(rhs, "matmul", |a, b| a.matmul(b, bmnk, lhs_l, rhs_l))
     }
 
@@ -1365,4 +1403,40 @@ fn random_storage(values: Vec<f64>, dtype: DType, op: &str) -> Result<CpuStorage
         DType::BF16 => CpuStorage::BF16(values.into_iter().map(half::bf16::from_f64).collect()),
         _ => crate::bail!("{op}: unsupported dtype {dtype:?}"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Device, Tensor};
+
+    /// A failed submission loses the work recorded before it: the op that submitted gets the
+    /// error, and every later op and read on the device fails too, rather than read stale data.
+    #[test]
+    fn a_failed_submit_is_sticky() -> Result<()> {
+        let ordinal = std::env::var("CANDLE_VULKAN_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let inner = device::private_device(ordinal)?;
+        let device = Device::Vulkan(VulkanDevice {
+            inner: inner.clone(),
+        });
+        let x = Tensor::arange(0f32, 8., &device)?;
+        let y = (x.exp()? + 1.)?;
+        assert_eq!(y.to_vec1::<f32>()?.len(), 8);
+        // Work recorded, then a submission that fails.
+        let z = (&y * 2.)?;
+        inner.fail_next_submit();
+        let err = device.synchronize().unwrap_err().to_string();
+        assert!(err.contains("submitting"), "{err}");
+        // z's result was lost: reading it fails, as does every later op.
+        let err = z.to_vec1::<f32>().unwrap_err().to_string();
+        assert!(err.contains("no more work"), "{err}");
+        assert!((&y + 1.).is_err());
+        assert!(Tensor::zeros(4, DType::F32, &device).is_err());
+        assert!(Tensor::new(&[1f32, 2.], &device).is_err());
+        assert!(device.synchronize().is_err());
+        Ok(())
+    }
 }

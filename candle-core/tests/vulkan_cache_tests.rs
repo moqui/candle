@@ -50,13 +50,15 @@ fn check(file: &std::path::Path, garbage: &[u8]) -> Result<()> {
         u32::from_le_bytes(data[8..12].try_into().unwrap()),
         vk.info().vendor_id
     );
-    // A new pipeline within 2 s of that write is not written at once...
+    // A new pipeline within the save interval of that write is not written at once (the interval
+    // made long here, so that a slow run cannot pass it)...
     let before = data.len();
+    vk.set_pipeline_cache_save_interval(std::time::Duration::from_secs(3600));
     let y = x.sin()?.to_vec1::<f32>()?;
     assert_eq!(y.len(), 10);
     assert_eq!(std::fs::read(file)?.len(), before);
-    // ...but at the first sync point after the 2 s, with no new pipeline then.
-    std::thread::sleep(std::time::Duration::from_millis(2100));
+    // ...but at the first sync point once the interval has passed, with no new pipeline then.
+    vk.set_pipeline_cache_save_interval(std::time::Duration::ZERO);
     device.synchronize()?;
     let after = std::fs::read(file)?.len();
     assert!(after > before, "{before} bytes, then {after}");

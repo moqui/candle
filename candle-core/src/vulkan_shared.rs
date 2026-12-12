@@ -31,6 +31,9 @@ pub struct VulkanDeviceInfo {
     pub api_version: (u32, u32, u32),
     /// The size of its largest device-local memory heap, in bytes.
     pub memory: u64,
+    /// Its PCI address as `domain:bus:device.function` in hexadecimal (`0000:01:00.0`), where the
+    /// driver reports it (`VK_EXT_pci_bus_info`).
+    pub pci_address: Option<String>,
 }
 
 impl VulkanDeviceInfo {
@@ -56,8 +59,9 @@ fn fallbacks() -> std::sync::MutexGuard<'static, Fallbacks> {
 }
 
 /// Counts one run of `op` on the CPU for a Vulkan device (its operands down to the host, the CPU
-/// op, the result back up), and logs the first for each op.
-pub(crate) fn note_fallback(op: &'static str) {
+/// op, the result back up), and logs the first for each op. Ops outside candle-core with a
+/// Vulkan kernel (candle-nn's) call it when they run on the CPU instead.
+pub fn note_fallback(op: &'static str) {
     let first = {
         let mut f = fallbacks();
         *f.counts.entry(op).or_insert(0) += 1;
