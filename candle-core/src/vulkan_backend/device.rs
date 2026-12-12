@@ -276,14 +276,20 @@ pub(crate) fn device(ordinal: usize) -> Result<Arc<DeviceInner>> {
     Ok(d)
 }
 
+/// The first memory type the buffer accepts that has the first set of `wanted` flags any type has
+/// (and none of `unwanted`).
 fn pick_memory_type(
     mem: &vk::PhysicalDeviceMemoryProperties,
     type_bits: u32,
     wanted: &[vk::MemoryPropertyFlags],
+    unwanted: vk::MemoryPropertyFlags,
 ) -> Option<u32> {
     for flags in wanted {
         for (i, t) in mem.memory_types_as_slice().iter().enumerate() {
-            if type_bits & (1 << i) != 0 && t.property_flags.contains(*flags) {
+            if type_bits & (1 << i) != 0
+                && t.property_flags.contains(*flags)
+                && !t.property_flags.intersects(unwanted)
+            {
                 return Some(i as u32);
             }
         }
@@ -423,6 +429,7 @@ impl DeviceInner {
                     M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
                     M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
                 ],
+                M::empty(),
             )
         } else {
             None
@@ -434,12 +441,22 @@ impl DeviceInner {
                 M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
                 M::HOST_VISIBLE | M::HOST_COHERENT,
             ],
+            M::empty(),
         )
         .ok_or_else(|| Error::Vulkan(format!("{}: no host-visible memory", info.name)))?;
         let (device_type, uma) = match uma_type {
             Some(t) => (t, true),
             None => (
-                pick_memory_type(&mem, type_bits, &[M::DEVICE_LOCAL, M::empty()])
+                // Plain device memory, not the host-visible window some drivers offer onto it.
+                pick_memory_type(&mem, type_bits, &[M::DEVICE_LOCAL], M::HOST_VISIBLE)
+                    .or_else(|| {
+                        pick_memory_type(
+                            &mem,
+                            type_bits,
+                            &[M::DEVICE_LOCAL, M::empty()],
+                            M::empty(),
+                        )
+                    })
                     .ok_or_else(|| Error::Vulkan(format!("{}: no device memory", info.name)))?,
                 false,
             ),
