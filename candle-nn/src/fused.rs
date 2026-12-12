@@ -1768,8 +1768,8 @@ impl candle::CustomOp3 for AttentionGated {
 
 /// QSA's choice (Qwen4's sparse attention): token `t` of `scores` `(T, n)` f32 (at position `pos0 + t`) sees the
 /// `(p + 1) / block` blocks of positions that end at or before it, the first of its row's scores; it attends to the
-/// positions of its `picks` best blocks and of its own incomplete block. Gives each token's positions `(T, picks * block
-/// + block - 1)` u32 (`u32::MAX` after them; up to `picks` blocks, every position up to its own), for
+/// positions of its `picks` best blocks and of its own incomplete block. Gives each token's positions
+/// `(T, picks * block + block - 1)` u32 (`u32::MAX` after them; up to `picks` blocks, every position up to its own), for
 /// [`attention_gated_selected`]. The blocks go in order, of those scored equal to the last picked the first, so a run
 /// picks and sums as another does.
 pub fn qsa_select(scores: &Tensor, pos0: usize, block: usize, picks: usize) -> Result<Tensor> {
