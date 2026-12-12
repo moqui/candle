@@ -422,6 +422,11 @@ fn qsa_select_on(device: &Device) -> Result<()> {
             let p = pos0 + ti;
             let visible = (p + 1) / block;
             let mut row: Vec<u32> = got[ti].iter().cloned().filter(|&j| j != u32::MAX).collect();
+            // in order: the picked blocks' positions, then the tail's
+            assert!(
+                row.windows(2).all(|w| w[0] < w[1]),
+                "token {ti}: out of order"
+            );
             row.sort();
             if visible <= picks {
                 assert_eq!(row, (0..=p as u32).collect::<Vec<_>>(), "token {ti} at {p}");
@@ -447,6 +452,13 @@ fn qsa_select_on(device: &Device) -> Result<()> {
             assert!(
                 worst_in >= best_out,
                 "token {ti}: picked {worst_in} under {best_out}"
+            );
+            // Of the blocks tied with the last picked, the first.
+            let tied: Vec<usize> = (0..visible).filter(|&b| s[ti][b] == worst_in).collect();
+            let taken = tied.iter().filter(|b| picked.contains(b)).count();
+            assert!(
+                tied[..taken].iter().all(|b| picked.contains(b)),
+                "token {ti}: the ties taken are not the first"
             );
             let tail: Vec<u32> = row
                 .iter()

@@ -769,6 +769,38 @@ __device__ __forceinline__ uint32_t qsa_key(float f) {
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
 }
 
+// An exclusive prefix sum of each thread's `v` over the block (at most 1024 threads), `sums` 32 words of shared
+// memory; every thread of the block calls it.
+__device__ uint32_t block_exclusive_scan(uint32_t v, uint32_t *sums) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warps = (blockDim.x + 31) >> 5;
+    uint32_t incl = v;
+    for (int d = 1; d < 32; d <<= 1) {
+        const uint32_t up = __shfl_up_sync(0xffffffffu, incl, d);
+        if (lane >= d) {
+            incl += up;
+        }
+    }
+    __syncthreads();
+    if (lane == 31) {
+        sums[warp] = incl;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        const uint32_t x = lane < warps ? sums[lane] : 0u;
+        uint32_t w = x;
+        for (int d = 1; d < 32; d <<= 1) {
+            const uint32_t up = __shfl_up_sync(0xffffffffu, w, d);
+            if (lane >= d) {
+                w += up;
+            }
+        }
+        sums[lane] = w - x;
+    }
+    __syncthreads();
+    return sums[warp] + incl - v;
+}
+
 extern "C" __global__ void qsa_select_f32(const float *scores, int ld, int T, int pos0, int block, int picks,
                                           int n_sel, uint32_t *out) {
     const int t = blockIdx.x;
@@ -849,26 +881,63 @@ extern "C" __global__ void qsa_select_f32(const float *scores, int ld, int T, in
         }
         __syncthreads();
     }
-    // `prefix` is the picks-th best score's key: every block above it, and `need` of those equal to it.
-    __shared__ int n_out, n_eq;
-    if (tid == 0) {
-        n_out = 0;
-        n_eq = 0;
+    // `prefix` is the picks-th best score's key: every block above it, and the first `need` (by index) of those equal
+    // to it, so the picks are the same from run to run (scores of 0 tie often). They go out in block order, so the
+    // attention over them sums in the same order too: bitmaps of the blocks above and equal, the equal ones' ranks and
+    // then the picks' places from scans over the bitmaps' words.
+    extern __shared__ uint32_t qsa_bits[];
+    const int words = (visible + 31) / 32;
+    uint32_t *above = qsa_bits;
+    uint32_t *equal = qsa_bits + words;
+    for (int w = tid; w < words; w += nt) {
+        above[w] = 0;
+        equal[w] = 0;
     }
     __syncthreads();
     const uint32_t threshold = prefix;
     const int equal_wanted = need;
     for (int i = tid; i < visible; i += nt) {
         const uint32_t k = qsa_key(row[i]);
-        bool take = k > threshold;
-        if (!take && k == threshold) {
-            take = atomicAdd(&n_eq, 1) < equal_wanted;
+        if (k > threshold) {
+            atomicOr(&above[i >> 5], 1u << (i & 31));
+        } else if (k == threshold) {
+            atomicOr(&equal[i >> 5], 1u << (i & 31));
         }
-        if (take) {
-            const int s = atomicAdd(&n_out, 1);
+    }
+    __syncthreads();
+    // Each thread a run of words: the first `equal_wanted` equal blocks join those above.
+    const int per = (words + nt - 1) / nt;
+    const int w0 = min(tid * per, words), w1 = min(w0 + per, words);
+    __shared__ uint32_t scan_sums[32];
+    uint32_t mine = 0;
+    for (int w = w0; w < w1; ++w) {
+        mine += __popc(equal[w]);
+    }
+    int rank = (int)block_exclusive_scan(mine, scan_sums);
+    for (int w = w0; w < w1 && rank < equal_wanted; ++w) {
+        uint32_t e = equal[w];
+        while (e && rank < equal_wanted) {
+            const uint32_t low = e & (~e + 1u);
+            above[w] |= low;
+            e ^= low;
+            ++rank;
+        }
+    }
+    __syncthreads();
+    mine = 0;
+    for (int w = w0; w < w1; ++w) {
+        mine += __popc(above[w]);
+    }
+    int s = (int)block_exclusive_scan(mine, scan_sums);
+    for (int w = w0; w < w1; ++w) {
+        uint32_t a = above[w];
+        while (a) {
+            const int i = w * 32 + __ffs(a) - 1;
+            a &= a - 1;
             for (int m = 0; m < block; ++m) {
                 o[s * block + m] = (uint32_t)(i * block + m);
             }
+            ++s;
         }
     }
     // The incomplete block's positions after the picks.

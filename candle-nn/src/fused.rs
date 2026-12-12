@@ -1770,7 +1770,8 @@ impl candle::CustomOp3 for AttentionGated {
 /// `(p + 1) / block` blocks of positions that end at or before it, the first of its row's scores; it attends to the
 /// positions of its `picks` best blocks and of its own incomplete block. Gives each token's positions `(T, picks * block
 /// + block - 1)` u32 (`u32::MAX` after them; up to `picks` blocks, every position up to its own), for
-/// [`attention_gated_selected`].
+/// [`attention_gated_selected`]. The blocks go in order, of those scored equal to the last picked the first, so a run
+/// picks and sums as another does.
 pub fn qsa_select(scores: &Tensor, pos0: usize, block: usize, picks: usize) -> Result<Tensor> {
     let (t, n) = scores.dims2()?;
     if scores.dtype() != DType::F32 || block == 0 || picks == 0 {
@@ -1832,8 +1833,9 @@ impl candle::CustomOp1 for QsaSelect {
             let row = &scores[ti * n..ti * n + visible];
             let mut order: Vec<u32> = (0..visible as u32).collect();
             order.select_nth_unstable_by(picks - 1, |&a, &b| {
-                row[b as usize].total_cmp(&row[a as usize])
+                row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b))
             });
+            order[..picks].sort_unstable();
             for (s, &b) in order[..picks].iter().enumerate() {
                 for m in 0..block {
                     o[s * block + m] = b * block as u32 + m as u32;
@@ -1888,10 +1890,18 @@ impl candle::CustomOp1 for QsaSelect {
         b.arg(&k_i);
         b.arg(&s_i);
         b.arg(&out);
+        // two bitmaps of the row's blocks
+        let smem = 2 * n.div_ceil(32) * 4;
+        use candle::cuda_backend::cudarc::driver::sys::CUfunction_attribute;
+        func.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            smem as i32,
+        )
+        .w()?;
         let cfg = LaunchConfig {
             grid_dim: (t.max(1) as u32, 1, 1),
             block_dim: (1024, 1, 1),
-            shared_mem_bytes: 0,
+            shared_mem_bytes: smem as u32,
         };
         // SAFETY: ffi; each block reads its row's first (p + 1) / block scores, within the checked n.
         unsafe { b.launch(cfg) }.w()?;
