@@ -136,6 +136,8 @@ pub(crate) struct Allocator {
     next_id: u64,
     /// Bytes in blocks, for each kind.
     pub(crate) reserved: [u64; 2],
+    /// The largest block the device takes (its maxBufferSize and maxStorageBufferRange).
+    max_block: u64,
 }
 
 fn round_up(v: u64, to: u64) -> u64 {
@@ -154,8 +156,9 @@ fn size_class(size: u64) -> u64 {
 }
 
 impl Allocator {
-    pub(crate) fn new(types: [u32; 2], host_visible: [bool; 2]) -> Self {
+    pub(crate) fn new(types: [u32; 2], host_visible: [bool; 2], max_block: u64) -> Self {
         Self {
+            max_block,
             types,
             host_visible,
             pools: [Vec::new(), Vec::new()],
@@ -283,7 +286,11 @@ impl Allocator {
                 size,
             });
         }
-        let class = size_class(size);
+        // A class past the device's largest buffer (RADV's is 4 GiB less 4 bytes) is the size
+        // itself.
+        let class = Some(size_class(size))
+            .filter(|c| *c <= self.max_block)
+            .unwrap_or(size);
         if kind == MemKind::Device {
             if let Some(i) = self.cache.iter().position(|b| b.size == class) {
                 let block = self.cache.swap_remove(i);

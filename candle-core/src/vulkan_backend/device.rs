@@ -501,7 +501,13 @@ impl DeviceInner {
                 false,
             ),
         };
-        let alloc = Allocator::new([device_type, staging_type], [uma, true]);
+        // maxBufferSize is a Vulkan 1.3 limit; before it, the storage range bounds a block.
+        let max_buffer = if api13 { p13.max_buffer_size } else { u64::MAX };
+        let alloc = Allocator::new(
+            [device_type, staging_type],
+            [uma, true],
+            max_buffer.min(caps.max_storage_range),
+        );
 
         // Descriptor set and pipeline layouts, by the number of storage buffers.
         let mut set_layouts = Vec::new();
