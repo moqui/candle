@@ -37,6 +37,32 @@ pub fn log_softmax<D: candle::shape::Dim>(xs: &Tensor, d: D) -> Result<Tensor> {
     Ok(log_sm)
 }
 
+/// The CPU round trip of a custom op with a Vulkan kernel, for the cases its kernel does not cover.
+#[cfg(feature = "vulkan")]
+pub(crate) mod vulkan {
+    use candle::backend::{BackendDevice, BackendStorage};
+    use candle::{CpuStorage, Result, Shape, VulkanStorage};
+
+    /// Runs `cpu` on host copies of `inputs` and uploads its result, counted as a fallback of `op`
+    /// (`candle::vulkan::fallback_counts`), as the custom ops' default `vulkan_fwd` does.
+    pub(crate) fn on_cpu(
+        op: &'static str,
+        inputs: &[&VulkanStorage],
+        cpu: impl FnOnce(&[CpuStorage]) -> Result<(CpuStorage, Shape)>,
+    ) -> Result<(VulkanStorage, Shape)> {
+        candle::vulkan::note_fallback(op);
+        let host = inputs
+            .iter()
+            .map(|s| s.to_cpu_storage())
+            .collect::<Result<Vec<_>>>()?;
+        let (out, shape) = cpu(&host)?;
+        Ok((
+            inputs[0].device().storage_from_cpu_storage_owned(out)?,
+            shape,
+        ))
+    }
+}
+
 pub fn silu(xs: &Tensor) -> Result<Tensor> {
     xs.silu()
 }
@@ -132,6 +158,20 @@ impl candle::CustomOp1 for Sigmoid {
             device: dev.clone(),
         };
         Ok((dst, layout.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        storage: &candle::VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        match storage.sigmoid(layout)? {
+            Some(out) => Ok((out, layout.shape().clone())),
+            None => {
+                crate::ops::vulkan::on_cpu(self.name(), &[storage], |c| self.cpu_fwd(&c[0], layout))
+            }
+        }
     }
 
     #[cfg(feature = "metal")]
@@ -386,6 +426,20 @@ impl candle::CustomOp1 for SoftmaxLastDim {
         Ok((dst, layout.shape().clone()))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        storage: &candle::VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        match storage.softmax_last_dim(layout)? {
+            Some(out) => Ok((out, layout.shape().clone())),
+            None => {
+                crate::ops::vulkan::on_cpu(self.name(), &[storage], |c| self.cpu_fwd(&c[0], layout))
+            }
+        }
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -605,6 +659,22 @@ impl candle::CustomOp2 for RmsNorm {
             device: dev.clone(),
         };
         Ok((dst, l1.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        match s1.rms_norm(l1, s2, l2, self.eps)? {
+            Some(out) => Ok((out, l1.shape().clone())),
+            None => crate::ops::vulkan::on_cpu(self.name(), &[s1, s2], |c| {
+                self.cpu_fwd(&c[0], l1, &c[1], l2)
+            }),
+        }
     }
 
     #[cfg(feature = "metal")]
@@ -850,6 +920,24 @@ impl candle::CustomOp3 for LayerNorm {
             device: dev.clone(),
         };
         Ok((dst, l1.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        match s1.layer_norm(l1, s2, l2, s3, l3, self.eps)? {
+            Some(out) => Ok((out, l1.shape().clone())),
+            None => crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+                self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+            }),
+        }
     }
 
     #[cfg(feature = "metal")]

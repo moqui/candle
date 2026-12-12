@@ -183,6 +183,25 @@ impl candle::CustomOp3 for RotaryEmbI {
         Ok((dst, l1.shape().clone()))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use candle::vulkan::RopeKind;
+        match s1.rope(l1, s2, l2, s3, l3, RopeKind::Interleaved)? {
+            Some(out) => Ok((out, l1.shape().clone())),
+            None => crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+                self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+            }),
+        }
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -488,6 +507,25 @@ impl candle::CustomOp3 for RotaryEmb {
         Ok((dst, l1.shape().clone()))
     }
 
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use candle::vulkan::RopeKind;
+        match s1.rope(l1, s2, l2, s3, l3, RopeKind::Halves)? {
+            Some(out) => Ok((out, l1.shape().clone())),
+            None => crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+                self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+            }),
+        }
+    }
+
     #[cfg(feature = "metal")]
     fn metal_fwd(
         &self,
@@ -760,6 +798,25 @@ impl candle::CustomOp3 for RotaryEmbThd {
             device: dev.clone(),
         };
         Ok((dst, l1.shape().clone()))
+    }
+
+    #[cfg(feature = "vulkan")]
+    fn vulkan_fwd(
+        &self,
+        s1: &candle::VulkanStorage,
+        l1: &Layout,
+        s2: &candle::VulkanStorage,
+        l2: &Layout,
+        s3: &candle::VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(candle::VulkanStorage, Shape)> {
+        use candle::vulkan::RopeKind;
+        match s1.rope(l1, s2, l2, s3, l3, RopeKind::HalvesThd)? {
+            Some(out) => Ok((out, l1.shape().clone())),
+            None => crate::ops::vulkan::on_cpu(self.name(), &[s1, s2, s3], |c| {
+                self.cpu_fwd(&c[0], l1, &c[1], l2, &c[2], l3)
+            }),
+        }
     }
 
     #[cfg(feature = "metal")]
