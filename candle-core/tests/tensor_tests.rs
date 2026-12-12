@@ -2313,3 +2313,22 @@ fn tensor_moved_between_gpus_arrives_before_it_is_read() -> Result<()> {
     }
     Ok(())
 }
+
+/// A strided fp8 (e4m3) tensor made contiguous on CUDA: the copy kernel's name.
+#[cfg(feature = "cuda")]
+#[test]
+fn contiguous_fp8_cuda() -> Result<()> {
+    let device = Device::new_cuda(0)?;
+    let x = Tensor::arange(0f32, 24., &device)?
+        .reshape((2, 3, 4))?
+        .to_dtype(DType::F8E4M3)?;
+    let part = x.narrow(1, 0, 2)?.contiguous()?;
+    let got = part.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+    let want = x
+        .to_dtype(DType::F32)?
+        .narrow(1, 0, 2)?
+        .contiguous()?
+        .to_vec3::<f32>()?;
+    assert_eq!(got, want);
+    Ok(())
+}
