@@ -1889,7 +1889,7 @@ impl candle::CustomOp1 for QsaSelect {
         b.arg(&out);
         let cfg = LaunchConfig {
             grid_dim: (t.max(1) as u32, 1, 1),
-            block_dim: (512, 1, 1),
+            block_dim: (1024, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: ffi; each block reads its row's first (p + 1) / block scores, within the checked n.
@@ -2278,8 +2278,12 @@ impl candle::CustomOp2 for QsaScores {
         b.arg(&dm);
         b.arg(&sn);
         b.arg(&self.scale);
+        // 64 blocks a CUDA block, a warp a block key at a time.
+        if !dim.is_multiple_of(128) {
+            candle::bail!("qsa_scores: keys of {dim}, not a multiple of 128")
+        }
         let cfg = LaunchConfig {
-            grid_dim: (seen.div_ceil(256).max(1) as u32, t as u32, 1),
+            grid_dim: (seen.div_ceil(64).max(1) as u32, t as u32, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: (heads * dim * 4) as u32,
         };

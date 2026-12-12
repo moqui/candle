@@ -791,7 +791,7 @@ extern "C" __global__ void qsa_select_f32(const float *scores, int ld, int T, in
         return;
     }
     const float *row = scores + (size_t)t * ld;
-    __shared__ uint32_t hist[256];
+    __shared__ uint32_t hist[2048];
     __shared__ uint32_t prefix, mask;
     __shared__ int need;  // of the scores matching the prefix, how many of the best are still to take
     if (tid == 0) {
@@ -799,8 +799,11 @@ extern "C" __global__ void qsa_select_f32(const float *scores, int ld, int T, in
         mask = 0;
         need = picks;
     }
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = tid; i < 256; i += nt) {
+    // Three passes: bits 21-31, 10-20, 0-9.
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+        const uint32_t bins = pass == 2 ? 1024u : 2048u;
+        for (int i = tid; i < (int)bins; i += nt) {
             hist[i] = 0;
         }
         __syncthreads();
@@ -808,20 +811,40 @@ extern "C" __global__ void qsa_select_f32(const float *scores, int ld, int T, in
         for (int i = tid; i < visible; i += nt) {
             const uint32_t k = qsa_key(row[i]);
             if ((k & mk) == pf) {
-                atomicAdd(&hist[(k >> shift) & 255u], 1u);
+                atomicAdd(&hist[(k >> shift) & (bins - 1)], 1u);
             }
         }
         __syncthreads();
-        if (tid == 0) {
-            int left = need;
-            for (int b = 255; b >= 0; --b) {
-                if ((int)hist[b] >= left) {
-                    prefix |= (uint32_t)b << shift;
-                    mask |= 255u << shift;
-                    need = left;
+        // The bin holding the need-th best, from the top: a warp's lanes sum 64 bins each (32 in the last pass), then
+        // lane 0 finds the lane's range and the bin in it.
+        if (tid < 32) {
+            const int per_lane = bins / 32;
+            uint32_t mine = 0;
+            for (int i = 0; i < per_lane; ++i) {
+                mine += hist[bins - 1 - (tid * per_lane + i)];
+            }
+            __shared__ uint32_t lane_sum[32];
+            lane_sum[tid] = mine;
+            __syncwarp();
+            if (tid == 0) {
+                int left = need;
+                for (int l = 0; l < 32; ++l) {
+                    if ((int)lane_sum[l] < left) {
+                        left -= lane_sum[l];
+                        continue;
+                    }
+                    for (int i = 0; i < per_lane; ++i) {
+                        const int b = bins - 1 - (l * per_lane + i);
+                        if ((int)hist[b] >= left) {
+                            prefix |= (uint32_t)b << shift;
+                            mask |= (bins - 1) << shift;
+                            need = left;
+                            break;
+                        }
+                        left -= hist[b];
+                    }
                     break;
                 }
-                left -= hist[b];
             }
         }
         __syncthreads();
@@ -1236,7 +1259,8 @@ extern "C" __global__ void qsa_query(const float *q, float *out, int heads, cons
 }
 
 // A few tokens' block scores: score[t][j] = scale * sum over heads of relu(q[t][h] . blocks[j]), for the first `seen`
-// blocks; a CUDA block a token and 256 blocks, a thread a block.
+// blocks; a CUDA block a token and 64 blocks, a warp a block key at a time (its lanes reading the row together, dim / 4
+// values each as float4: dim up to 128... any multiple of 128 by more loads).
 extern "C" __global__ void qsa_scores(const float *q, const float *blocks, float *scores, int heads, int dim,
                                       int seen, float scale) {
     extern __shared__ float qsa_q[];  // heads * dim
@@ -1245,20 +1269,26 @@ extern "C" __global__ void qsa_scores(const float *q, const float *blocks, float
         qsa_q[i] = q[(size_t)t * heads * dim + i];
     }
     __syncthreads();
-    const int j = blockIdx.x * blockDim.x + threadIdx.x;
-    if (j >= seen) {
-        return;
-    }
-    const float4 *k = reinterpret_cast<const float4 *>(blocks + (size_t)j * dim);
-    float total = 0.f;
-    for (int h = 0; h < heads; ++h) {
-        const float4 *qh = reinterpret_cast<const float4 *>(qsa_q + h * dim);
-        float dot = 0.f;
-        for (int i = 0; i < dim / 4; ++i) {
-            const float4 a = qh[i], b = k[i];
-            dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32, warps = blockDim.x / 32;
+    const int per = 64;  // blocks a CUDA block
+    const int j0 = blockIdx.x * per;
+    for (int j = j0 + warp; j < min(j0 + per, seen); j += warps) {
+        const float *k = blocks + (size_t)j * dim;
+        float total = 0.f;
+        for (int h = 0; h < heads; ++h) {
+            const float *qh = qsa_q + h * dim;
+            float dot = 0.f;
+            for (int i = lane * 4; i < dim; i += 128) {
+                const float4 b4 = *reinterpret_cast<const float4 *>(k + i);
+                dot += qh[i] * b4.x + qh[i + 1] * b4.y + qh[i + 2] * b4.z + qh[i + 3] * b4.w;
+            }
+            for (int o = 16; o > 0; o >>= 1) {
+                dot += __shfl_xor_sync(0xffffffff, dot, o);
+            }
+            total += fmaxf(dot, 0.f);
         }
-        total += fmaxf(dot, 0.f);
+        if (lane == 0) {
+            scores[(size_t)t * seen + j] = total * scale;
+        }
     }
-    scores[(size_t)t * seen + j] = total * scale;
 }
