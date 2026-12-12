@@ -8,6 +8,7 @@
 //! - [`silu_scaled_prefix`]: `silu(x * scale)` over the first columns of each row.
 //! - [`weighted_sum`]: `sum_i w[t][i] * y[t][i]`, the experts' outputs by their weights.
 //! - [`add_gated`]: `base + y * sigmoid(x . v)` per row, a gated branch (a shared expert) added.
+//! - [`top_k`]: each row's `k` largest and their indices, for a sampler.
 
 use candle::{CpuStorage, DType, Layout, Result, Shape, Tensor};
 
@@ -2293,6 +2294,128 @@ impl candle::CustomOp2 for QsaScores {
         Ok((
             candle::CudaStorage::wrap_cuda_slice(out, dev),
             Shape::from((t, seen)),
+        ))
+    }
+}
+
+/// The `k` largest of each row of `x` `(R, n)` (f32, `k <= n`), in no order (of values equal to the `k`th, any), and
+/// the values at `extra`'s indices (`-inf` past the row): `(R, 2 * (k + m))` u32 with `m = extra.len()`, a row the `k +
+/// m` indices, then their values' bits. A sampler's candidates read in one small copy where the row is a vocabulary.
+pub fn top_k(x: &Tensor, k: usize, extra: &[u32]) -> Result<Tensor> {
+    let (r, n) = x.dims2()?;
+    if x.dtype() != DType::F32 || k == 0 || k > n {
+        candle::bail!("top_k: x {:?} of {:?}, k {k}", x.shape(), x.dtype())
+    }
+    x.contiguous()?.apply_op1_no_bwd(&TopK {
+        r,
+        n,
+        k,
+        extra: extra.to_vec(),
+    })
+}
+
+struct TopK {
+    r: usize,
+    n: usize,
+    k: usize,
+    extra: Vec<u32>,
+}
+
+impl candle::CustomOp1 for TopK {
+    fn name(&self) -> &'static str {
+        "top-k"
+    }
+
+    fn cpu_fwd(&self, s: &CpuStorage, l: &Layout) -> Result<(CpuStorage, Shape)> {
+        let x = cpu(s, l, "top_k")?;
+        let (n, k, m) = (self.n, self.k, self.extra.len());
+        let width = 2 * (k + m);
+        let mut out = vec![0u32; self.r * width];
+        for (ri, o) in out.chunks_mut(width).enumerate() {
+            let row = &x[ri * n..(ri + 1) * n];
+            let mut order: Vec<u32> = (0..n as u32).collect();
+            order.select_nth_unstable_by(k - 1, |&a, &b| {
+                row[b as usize].total_cmp(&row[a as usize])
+            });
+            let picked = order[..k].iter().chain(&self.extra);
+            for (j, &i) in picked.enumerate() {
+                o[j] = i;
+                o[k + m + j] = row
+                    .get(i as usize)
+                    .copied()
+                    .unwrap_or(f32::NEG_INFINITY)
+                    .to_bits();
+            }
+        }
+        Ok((CpuStorage::U32(out), Shape::from((self.r, width))))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s: &candle::CudaStorage,
+        l: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let (r, n, k, m) = (self.r, self.n, self.k, self.extra.len());
+        let width = 2 * (k + m);
+        let dev = s.device.clone();
+        let x = gpu::view(s, l, "top_k")?;
+        // First each chunk's k largest (a chunk stays in its SM's L1 over the passes), then the k of those.
+        let chunk = (4 * k).max(4096);
+        let chunks = n.div_ceil(chunk);
+        let m_c = chunks * k;
+        // SAFETY: the first kernel writes every candidate slot, the second every element of each row.
+        let (ci, cv) = unsafe { (dev.alloc::<u32>(r * m_c)?, dev.alloc::<u32>(r * m_c)?) };
+        let out = unsafe { dev.alloc::<u32>(r * width)? };
+        // a word for an empty list, never read
+        let extra = if m == 0 {
+            dev.clone_htod(&[0u32][..])?
+        } else {
+            dev.clone_htod(&self.extra[..])?
+        };
+        let (n_i, k_i, chunk_i, m_c_i, m_i) =
+            (n as i32, k as i32, chunk as i32, m_c as i32, m as i32);
+        let func = dev.get_or_load_func("top_k_chunks_f32", &kernels::FUSED)?;
+        let mut b = func.builder();
+        b.arg(&x);
+        b.arg(&n_i);
+        b.arg(&k_i);
+        b.arg(&chunk_i);
+        b.arg(&ci);
+        b.arg(&cv);
+        let cfg = LaunchConfig {
+            grid_dim: (chunks as u32, r.max(1) as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; each block reads its chunk of its row and writes its k candidate slots.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        let func = dev.get_or_load_func("top_k_f32", &kernels::FUSED)?;
+        let mut b = func.builder();
+        b.arg(&x);
+        b.arg(&n_i);
+        b.arg(&ci);
+        b.arg(&cv);
+        b.arg(&m_c_i);
+        b.arg(&k_i);
+        b.arg(&extra);
+        b.arg(&m_i);
+        b.arg(&out);
+        let cfg = LaunchConfig {
+            grid_dim: (r.max(1) as u32, 1, 1),
+            block_dim: (1024, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; each block reads its row's candidates and the m extra indices' values, and writes its row of
+        // `width`.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(out, dev),
+            Shape::from((r, width)),
         ))
     }
 }

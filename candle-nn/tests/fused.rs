@@ -528,3 +528,72 @@ fn qsa_indexer_ops_cuda() -> Result<()> {
     assert!(diff(&sg, &sc)? < 1e-3, "qsa_scores: {}", diff(&sg, &sc)?);
     Ok(())
 }
+
+/// The top k against a sort: the k largest of each row (ties at the k-th any way), and the extra indices' values.
+fn top_k_on(device: &Device) -> Result<()> {
+    for (r, n, k) in [
+        (1usize, 248_320usize, 20usize),
+        (5, 5000, 300),
+        (3, 64, 64),
+        (2, 3000, 1),
+    ] {
+        let x = Tensor::rand(-15f32, 15.0, (r, n), device)?;
+        // ties
+        let x = (x * 64.0)?.round()?;
+        let extra = [3u32, 0, (n - 1) as u32, n as u32 + 5];
+        let got = candle_nn::fused::top_k(&x, k, &extra)?.to_vec2::<u32>()?;
+        let rows = x.to_vec2::<f32>()?;
+        for (ri, row) in rows.iter().enumerate() {
+            let o = &got[ri];
+            let m = extra.len();
+            assert_eq!(o.len(), 2 * (k + m));
+            let mut sorted = row.clone();
+            sorted.sort_by(|a, b| b.total_cmp(a));
+            let mut vals: Vec<f32> = Vec::new();
+            let mut seen = std::collections::BTreeSet::new();
+            for j in 0..k {
+                let i = o[j] as usize;
+                assert!(seen.insert(i), "row {ri}: {i} twice");
+                let v = f32::from_bits(o[k + m + j]);
+                assert_eq!(v, row[i], "row {ri}: the value of {i}");
+                vals.push(v);
+            }
+            vals.sort_by(|a, b| b.total_cmp(a));
+            assert_eq!(vals, sorted[..k].to_vec(), "row {ri}");
+            for (j, &e) in extra.iter().enumerate() {
+                assert_eq!(o[k + j], e);
+                let want = row.get(e as usize).copied().unwrap_or(f32::NEG_INFINITY);
+                assert_eq!(f32::from_bits(o[2 * k + m + j]), want);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn top_k_cpu() -> Result<()> {
+    top_k_on(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn top_k_cuda() -> Result<()> {
+    let device = Device::new_cuda(0)?;
+    top_k_on(&device)?;
+    // the time a vocabulary's rows take
+    for (r, k) in [(1usize, 20usize), (3, 20), (3, 300), (3, 1500)] {
+        let x = Tensor::rand(-15f32, 15.0, (r, 248_320), &device)?;
+        candle_nn::fused::top_k(&x, k, &[])?;
+        device.synchronize()?;
+        let started = std::time::Instant::now();
+        for _ in 0..100 {
+            candle_nn::fused::top_k(&x, k, &[1, 2, 3])?;
+        }
+        device.synchronize()?;
+        println!(
+            "top_k {k} of {r} rows of 248,320: {:.1} us",
+            started.elapsed().as_secs_f64() * 1e4
+        );
+    }
+    Ok(())
+}

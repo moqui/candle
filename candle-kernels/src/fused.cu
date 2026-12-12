@@ -878,6 +878,155 @@ extern "C" __global__ void qsa_select_f32(const float *scores, int ld, int T, in
     }
 }
 
+// A block's choice of the `k` largest of `n` entries (k <= n), `load(i, key, value, index)` giving entry i's order key
+// (qsa_key of its value; 0 for an entry not to take), value and index; written to oi/ov (indices, value bits) in no
+// order, of keys equal to the k-th any. Three radix passes over the keys (bits 21-31, 10-20, 0-9) find the k-th
+// largest, a warp's lanes adding to a bin once for all of them that fall in it (logits crowd into a few bins).
+template <typename Load>
+__device__ void top_k_block(int n, int k, Load load, uint32_t *oi, uint32_t *ov) {
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    const int lane = tid & 31;
+    __shared__ uint32_t hist[2048];
+    __shared__ uint32_t lane_sum[32];
+    __shared__ uint32_t prefix, mask;
+    __shared__ int need, n_out, n_eq;
+    if (tid == 0) {
+        prefix = 0;
+        mask = 0;
+        need = k;
+        n_out = 0;
+        n_eq = 0;
+    }
+    for (int pass = 0; pass < 3; ++pass) {
+        const int shift = pass == 0 ? 21 : (pass == 1 ? 10 : 0);
+        const uint32_t bins = pass == 2 ? 1024u : 2048u;
+        for (int i = tid; i < (int)bins; i += nt) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+        const uint32_t pf = prefix, mk = mask;
+        // a warp-uniform loop, so the whole warp matches its lanes' bins
+        for (int i0 = tid - lane; i0 < n; i0 += nt) {
+            const int i = i0 + lane;
+            uint32_t bin = 0xffffffffu;
+            if (i < n) {
+                uint32_t key, idx;
+                float v;
+                load(i, key, v, idx);
+                if ((key & mk) == pf) {
+                    bin = (key >> shift) & (bins - 1);
+                }
+            }
+            const uint32_t peers = __match_any_sync(0xffffffffu, bin);
+            if (bin != 0xffffffffu && (__ffs(peers) - 1) == lane) {
+                atomicAdd(&hist[bin], (uint32_t)__popc(peers));
+            }
+        }
+        __syncthreads();
+        if (tid < 32) {
+            const int per_lane = bins / 32;
+            uint32_t mine = 0;
+            for (int i = 0; i < per_lane; ++i) {
+                mine += hist[bins - 1 - (tid * per_lane + i)];
+            }
+            lane_sum[tid] = mine;
+            __syncwarp();
+            if (tid == 0) {
+                int left = need;
+                for (int l = 0; l < 32; ++l) {
+                    if ((int)lane_sum[l] < left) {
+                        left -= lane_sum[l];
+                        continue;
+                    }
+                    for (int i = 0; i < per_lane; ++i) {
+                        const int b = bins - 1 - (l * per_lane + i);
+                        if ((int)hist[b] >= left) {
+                            prefix |= (uint32_t)b << shift;
+                            mask |= (bins - 1) << shift;
+                            need = left;
+                            break;
+                        }
+                        left -= hist[b];
+                    }
+                    break;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    const uint32_t threshold = prefix;
+    const int equal_wanted = need;
+    for (int i = tid; i < n; i += nt) {
+        uint32_t key, idx;
+        float v;
+        load(i, key, v, idx);
+        bool take = key > threshold;
+        if (!take && key == threshold) {
+            take = atomicAdd(&n_eq, 1) < equal_wanted;
+        }
+        if (take) {
+            const int s = atomicAdd(&n_out, 1);
+            oi[s] = idx;
+            ov[s] = __float_as_uint(v);
+        }
+    }
+}
+
+// The top k, first stage: chunk blockIdx.x of `chunk` entries of row blockIdx.y of `x` (R, n) gives its k largest (all
+// of them where it has fewer) to a row of candidates (R, chunks, k): their indices in `ci`, their values' bits in `cv`;
+// the slots past a short chunk's entries hold index 0xffffffff.
+extern "C" __global__ void top_k_chunks_f32(const float *x, int n, int k, int chunk, uint32_t *ci, uint32_t *cv) {
+    const int c = blockIdx.x;
+    const int r = blockIdx.y;
+    const int chunks = gridDim.x;
+    const int start = c * chunk;
+    const int len = min(chunk, n - start);
+    const float *row = x + (size_t)r * n + start;
+    uint32_t *oi = ci + ((size_t)r * chunks + c) * k;
+    uint32_t *ov = cv + ((size_t)r * chunks + c) * k;
+    if (len <= k) {
+        for (int i = threadIdx.x; i < k; i += blockDim.x) {
+            oi[i] = i < len ? (uint32_t)(start + i) : 0xffffffffu;
+            ov[i] = __float_as_uint(i < len ? row[i] : -INFINITY);
+        }
+        return;
+    }
+    top_k_block(
+        len, k,
+        [&](int i, uint32_t &key, float &v, uint32_t &idx) {
+            v = row[i];
+            key = qsa_key(v);
+            idx = (uint32_t)(start + i);
+        },
+        oi, ov);
+}
+
+// The top k, second stage: of row blockIdx.x's `m_c` candidates (`ci`, `cv`, a stage's rows), its k largest, and the
+// values of `x` (R, n) at the `m` indices `extra`: a row of `out` is the k + m indices, then their values' bits.
+extern "C" __global__ void top_k_f32(const float *x, int n, const uint32_t *ci, const uint32_t *cv, int m_c, int k,
+                                     const uint32_t *extra, int m, uint32_t *out) {
+    const int r = blockIdx.x;
+    const float *row = x + (size_t)r * n;
+    uint32_t *oi = out + (size_t)r * 2 * (k + m);
+    uint32_t *ov = oi + k + m;
+    for (int j = threadIdx.x; j < m; j += blockDim.x) {
+        const uint32_t e = extra[j];
+        oi[k + j] = e;
+        ov[k + j] = __float_as_uint(e < (uint32_t)n ? row[e] : -INFINITY);
+    }
+    const uint32_t *ri = ci + (size_t)r * m_c;
+    const uint32_t *rv = cv + (size_t)r * m_c;
+    top_k_block(
+        m_c, k,
+        [&](int i, uint32_t &key, float &v, uint32_t &idx) {
+            idx = ri[i];
+            v = __uint_as_float(rv[i]);
+            key = idx == 0xffffffffu ? 0u : qsa_key(v);
+        },
+        oi, ov);
+}
+
 // QSA's picks grouped for the tensor-core attention: the `group` tokens from t0 = blockIdx.x * group attend together
 // over the union of their picks, as llama.cpp groups 8. From each token's positions (`sel`, (T, n_sel), u32::MAX for
 // none) it gives the group's blocks of positions in order (`gblocks`, a row of `max_b` per group), with each block's
