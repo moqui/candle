@@ -76,6 +76,11 @@ fn create_instance() -> std::result::Result<Instance, String> {
             .any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == validation))
         {
             layers.push(validation.as_ptr());
+        } else {
+            tracing::warn!(
+                "vulkan: CANDLE_VULKAN_VALIDATION is set but VK_LAYER_KHRONOS_validation is not \
+                 installed (see VK_LAYER_PATH)"
+            );
         }
     }
     let info = vk::InstanceCreateInfo::default()
@@ -175,9 +180,14 @@ pub fn list_devices() -> Result<Vec<VulkanDeviceInfo>> {
 /// What the device offers the kernels.
 #[derive(Debug, Clone)]
 pub(crate) struct Caps {
+    pub(crate) int8: bool,
+    pub(crate) int16: bool,
     pub(crate) int64: bool,
+    pub(crate) float16: bool,
+    pub(crate) float64: bool,
     pub(crate) storage8: bool,
     pub(crate) storage16: bool,
+    pub(crate) subgroup_basic: bool,
     pub(crate) subgroup_arithmetic: bool,
     /// The subgroup size to require of the subgroup kernels, where the device lets it be set.
     pub(crate) required_subgroup_size: Option<u32>,
@@ -187,12 +197,29 @@ pub(crate) struct Caps {
 }
 
 impl Caps {
+    /// Whether the device can run a kernel that needs `needs` (`candle_vulkan_kernels::NEEDS_*`,
+    /// read from the capabilities of its SPIR-V). A bit not known here is refused.
     fn supports(&self, needs: u32) -> bool {
         use candle_vulkan_kernels as k;
-        (needs & k::NEEDS_8BIT == 0 || self.storage8)
-            && (needs & k::NEEDS_16BIT == 0 || self.storage16)
-            && (needs & k::NEEDS_INT64 == 0 || self.int64)
-            && (needs & k::NEEDS_SUBGROUP_ARITHMETIC == 0 || self.subgroup_arithmetic)
+        let have = [
+            (k::NEEDS_8BIT, self.storage8),
+            (k::NEEDS_16BIT, self.storage16),
+            (k::NEEDS_INT8, self.int8),
+            (k::NEEDS_INT16, self.int16),
+            (k::NEEDS_INT64, self.int64),
+            (k::NEEDS_FLOAT16, self.float16),
+            (k::NEEDS_FLOAT64, self.float64),
+            (k::NEEDS_SUBGROUP_BASIC, self.subgroup_basic),
+            (k::NEEDS_SUBGROUP_ARITHMETIC, self.subgroup_arithmetic),
+        ];
+        let mut rest = needs;
+        for (bit, ok) in have {
+            if needs & bit != 0 && !ok {
+                return false;
+            }
+            rest &= !bit;
+        }
+        rest == 0
     }
 }
 
@@ -341,9 +368,17 @@ impl DeviceInner {
                 .contains(vk::ShaderStageFlags::COMPUTE);
         let full_subgroups = api13 && f13.compute_full_subgroups == vk::TRUE;
         let caps = Caps {
+            int8: f12.shader_int8 == vk::TRUE,
+            int16: base.shader_int16 == vk::TRUE,
             int64: base.shader_int64 == vk::TRUE,
+            float16: f12.shader_float16 == vk::TRUE,
+            float64: base.shader_float64 == vk::TRUE,
             storage8: f12.storage_buffer8_bit_access == vk::TRUE,
             storage16: f11.storage_buffer16_bit_access == vk::TRUE,
+            subgroup_basic: compute_subgroups
+                && p11
+                    .subgroup_supported_operations
+                    .contains(vk::SubgroupFeatureFlags::BASIC),
             subgroup_arithmetic: compute_subgroups
                 && p11.subgroup_supported_operations.contains(
                     vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
@@ -365,15 +400,20 @@ impl DeviceInner {
             .ok_or_else(|| Error::Vulkan(format!("{}: no compute queue", info.name)))?
             as u32;
 
-        // What we turn on.
+        // What we turn on: every feature a kernel's capabilities can need, where the device has it.
         let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
             .storage_buffer16_bit_access(caps.storage16);
-        let mut e12 =
-            vk::PhysicalDeviceVulkan12Features::default().storage_buffer8_bit_access(caps.storage8);
+        let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
+            .storage_buffer8_bit_access(caps.storage8)
+            .shader_int8(caps.int8)
+            .shader_float16(caps.float16);
         let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(size_control)
             .compute_full_subgroups(full_subgroups);
-        let enabled = vk::PhysicalDeviceFeatures::default().shader_int64(caps.int64);
+        let enabled = vk::PhysicalDeviceFeatures::default()
+            .shader_int16(caps.int16)
+            .shader_int64(caps.int64)
+            .shader_float64(caps.float64);
         let mut e2 = vk::PhysicalDeviceFeatures2::default()
             .features(enabled)
             .push_next(&mut e11)
@@ -577,10 +617,15 @@ impl DeviceInner {
 
     /// A buffer of at least `size` bytes.
     pub(crate) fn alloc(self: &Arc<Self>, kind: MemKind, size: u64) -> Result<Buffer> {
-        if size > self.caps.max_storage_range {
+        // A buffer is bound whole, at its rounded size, so that is what must fit the device's
+        // limit.
+        let bound = super::memory::rounded_size(size);
+        if bound > self.caps.max_storage_range {
             return Err(Error::Vulkan(format!(
-                "a buffer of {size} bytes is past the device's largest storage buffer ({})",
-                self.caps.max_storage_range
+                "{}: a tensor of {size} bytes is larger than this device's largest storage buffer \
+                 (maxStorageBufferRange, {} bytes); the Vulkan backend binds each tensor as one \
+                 storage buffer",
+                self.info.name, self.caps.max_storage_range
             )));
         }
         for attempt in 0..3 {
@@ -870,6 +915,27 @@ impl DeviceInner {
             exec.current = Some(batch);
             return Ok(());
         }
+        match self.end_and_submit(exec, batch.cmd) {
+            Ok(fence) => {
+                batch.fence = fence;
+                let serial = batch.serial;
+                exec.in_flight.push_back(batch);
+                // In this order, so that a buffer dropped meanwhile is tagged with this serial or a
+                // later one.
+                self.submitted.store(serial, Ordering::SeqCst);
+                self.nonempty.store(false, Ordering::SeqCst);
+                self.recording.store(serial + 1, Ordering::SeqCst);
+                self.retire_done(exec, false)
+            }
+            Err(e) => {
+                self.abandon(exec, batch);
+                Err(e)
+            }
+        }
+    }
+
+    /// Ends a batch's command buffer and submits it, returning the fence it signals.
+    fn end_and_submit(&self, exec: &mut Exec, cmd: vk::CommandBuffer) -> Result<vk::Fence> {
         // Make the batch's writes visible to the host, for the reads that follow its fence.
         let to_host = vk::MemoryBarrier::default()
             .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
@@ -877,7 +943,7 @@ impl DeviceInner {
         // SAFETY: the command buffer is recording, under the exec lock.
         unsafe {
             self.device.cmd_pipeline_barrier(
-                batch.cmd,
+                cmd,
                 vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
                 vk::PipelineStageFlags::HOST,
                 vk::DependencyFlags::empty(),
@@ -886,7 +952,7 @@ impl DeviceInner {
                 &[],
             );
             self.device
-                .end_command_buffer(batch.cmd)
+                .end_command_buffer(cmd)
                 .map_err(|e| vk_error("ending a command buffer", e))?;
         }
         let fence = match exec.spare_fences.pop() {
@@ -900,21 +966,55 @@ impl DeviceInner {
                 .map_err(|e| vk_error("creating a fence", e))?
             }
         };
-        let cmds = [batch.cmd];
+        let cmds = [cmd];
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
         // SAFETY: the queue is used under the exec lock; the command buffer is executable and the
         // fence unsignaled.
-        unsafe { self.device.queue_submit(self.queue, &[submit], fence) }
-            .map_err(|e| vk_error("submitting to the queue", e))?;
-        batch.fence = fence;
+        if let Err(e) = unsafe { self.device.queue_submit(self.queue, &[submit], fence) } {
+            // The fence was not submitted, so it is still unsignaled and can be used again.
+            exec.spare_fences.push(fence);
+            return Err(vk_error("submitting to the queue", e));
+        }
+        Ok(fence)
+    }
+
+    /// Puts away a batch that could not be submitted. None of its commands ran: the op that
+    /// recorded the last of them gets the error, and the tensors those commands were to write keep
+    /// whatever they held. Its command buffer and descriptor pools are reset for reuse, and its
+    /// serial is retired once every earlier batch has completed, so that `completed` still means
+    /// that every batch up to it is done, and the buffers released against it (its staging ones
+    /// among them, which no other batch uses) go back to the pool. If the earlier batches cannot be
+    /// waited for (a lost device), the serial is not retired and those buffers stay pending.
+    fn abandon(&self, exec: &mut Exec, batch: Batch) {
         let serial = batch.serial;
-        exec.in_flight.push_back(batch);
-        // In this order, so that a buffer dropped meanwhile is tagged with this serial or a later
-        // one.
+        let earlier_done = self.retire_done(exec, true).is_ok();
+        // SAFETY: the command buffer is not pending (it was never submitted) and its pool allows
+        // resetting one buffer; the descriptor pools' sets are used by no pending command.
+        let reset = unsafe {
+            self.device
+                .reset_command_buffer(batch.cmd, vk::CommandBufferResetFlags::empty())
+                .and_then(|_| {
+                    batch.pools.iter().try_for_each(|p| {
+                        self.device
+                            .reset_descriptor_pool(*p, vk::DescriptorPoolResetFlags::empty())
+                    })
+                })
+        };
+        match reset {
+            Ok(()) => {
+                exec.spare_cmds.push(batch.cmd);
+                exec.spare_pools.extend(batch.pools);
+            }
+            Err(e) => tracing::warn!("vulkan: resetting a batch that failed to submit: {e}"),
+        }
         self.submitted.store(serial, Ordering::SeqCst);
         self.nonempty.store(false, Ordering::SeqCst);
         self.recording.store(serial + 1, Ordering::SeqCst);
-        self.retire_done(exec, false)
+        if earlier_done {
+            self.completed.store(serial, Ordering::SeqCst);
+        }
+        drop(batch.keep);
+        lock(&self.alloc).collect(&self.device, self.completed.load(Ordering::SeqCst));
     }
 
     /// Retires the submitted batches that have completed: all of them, waiting, with `wait`.
@@ -1071,6 +1171,12 @@ impl DeviceInner {
         let module = match pipes.modules.get(kernel.name) {
             Some(m) => *m,
             None => {
+                if !self.caps.supports(kernel.needs) {
+                    return Err(Error::Vulkan(format!(
+                        "{}: the device lacks a feature the {} kernel needs",
+                        self.info.name, kernel.name
+                    )));
+                }
                 let words: Vec<u32> = kernel
                     .spirv
                     .as_chunks::<4>()
@@ -1079,7 +1185,11 @@ impl DeviceInner {
                     .map(|c| u32::from_le_bytes(*c))
                     .collect();
                 let info = vk::ShaderModuleCreateInfo::default().code(&words);
-                // SAFETY: the words are a SPIR-V module glslc compiled for Vulkan 1.2.
+                // SAFETY: the words are a valid SPIR-V module, compiled by glslc for Vulkan 1.2,
+                // and every capability it declares is one whose device feature the device has and
+                // was created with: `needs` is read from those capabilities at build time, checked
+                // just above, and every feature it covers is enabled in `DeviceInner::new` when
+                // present.
                 let m = unsafe { self.device.create_shader_module(&info, None) }
                     .map_err(|e| vk_error(&format!("creating the {} shader", kernel.name), e))?;
                 pipes.modules.insert(kernel.name, m);

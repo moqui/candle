@@ -8,6 +8,65 @@
 //!
 //! The device is opened through the Vulkan loader at run time (`ash`'s `loaded`), so a build with
 //! Vulkan runs on a machine without it, on the CPU.
+//!
+//! # Devices
+//!
+//! [`list_devices`] numbers the devices: discrete GPUs first, then integrated, virtual and other
+//! GPUs, then software devices (lavapipe), each group in the driver's order. Every
+//! `Device::new_vulkan(n)` shares one logical device, queue and memory pool for `n`, and that
+//! device lives as long as the process: there is no teardown, the driver reclaims it at exit. Only
+//! the pipeline cache has state worth keeping (below).
+//!
+//! # Limits
+//!
+//! - **Tensor size.** A tensor is one storage buffer, bound whole, so it can be no larger than the
+//!   device's `maxStorageBufferRange`: 4 GiB less one byte on NVIDIA and RADV, 128 MiB on
+//!   lavapipe. Allocating a larger one fails with an error naming the limit. Splitting the binding,
+//!   or keeping such tensors on the host, is for a later version.
+//! - **Offsets and counts** are 32-bit in the kernels; an op past that runs on the CPU.
+//! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32);
+//!   copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
+//!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
+//!   used, and its ops run on the CPU.
+//!
+//! # Where results differ from the CPU's
+//!
+//! - **NaN in min, max, argmin and argmax** is skipped, as the CUDA backend does, where the CPU's
+//!   result depends on whether a NaN comes first. A reduction over NaN alone gives the identity
+//!   (+inf for min, -inf for max, index 0).
+//! - **Ids out of range** in `index_select` and `gather` give zero where the CPU reports an error.
+//!   An id at its type's maximum gives zero, as on the CPU.
+//! - **Sums** accumulate in f32 (f16 and bf16 included) in a tree, so they can differ from the
+//!   CPU's sequential sums in the last bits, and are usually closer to the exact sum.
+//! - **Transcendentals** (exp, tanh, erf...) are the device's, within a few ulps of the CPU's.
+//!
+//! # The pipeline cache
+//!
+//! Pipelines are built when first used. Where `CANDLE_VULKAN_PIPELINE_CACHE` names a file, the
+//! driver's pipeline cache is loaded from it when the device is opened (if it was written by the
+//! same device and driver) and written back at a sync point (a read to the host, `synchronize`)
+//! when pipelines were built since it was last written and at least 2 s have passed since then.
+//! Pipelines built after the last sync point are written only by
+//! [`VulkanDevice::save_pipeline_cache`], which a program should call when it shuts down. Device
+//! `n` past the first uses the file name with `.n` added. lavapipe keeps no pipeline cache.
+//!
+//! # Validation
+//!
+//! `CANDLE_VULKAN_VALIDATION=1` turns on the Khronos validation layer where it is installed; its
+//! reports go to standard output. Without root, unpack it from the distribution's package:
+//!
+//! ```text
+//! apt-get download vulkan-validationlayers && dpkg -x vulkan-validationlayers_*.deb vvl
+//! export VK_LAYER_PATH=$PWD/vvl/usr/share/vulkan/explicit_layer.d
+//! export LD_LIBRARY_PATH=$PWD/vvl/usr/lib/x86_64-linux-gnu
+//! CANDLE_VULKAN_VALIDATION=1 VK_LAYER_VALIDATE_SYNC=1 cargo test -p candle-core --features vulkan --tests
+//! ```
+//!
+//! (`VK_LAYER_VALIDATE_SYNC=1` adds the synchronization checks.) The suite reports nothing on the
+//! RTX 5070 Ti, the RADV iGPU of a Ryzen 9900X, or lavapipe.
+//!
+//! `CANDLE_VULKAN_DEVICE=n` picks the device the tests run on, and
+//! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
 
 mod device;
 mod memory;
@@ -830,7 +889,9 @@ impl VulkanStorage {
                 .u(src_right as u32)
                 .u(src_off)
                 .u(ids_off)
-                .u(ids_stride as u32);
+                .u(ids_stride as u32)
+                // The shader's run-time zero (it stores zeros converted from it).
+                .u(0);
             self.inner().dispatch(
                 kernel,
                 0,

@@ -263,7 +263,7 @@ fn ops_without_kernels_fall_back() -> Result<()> {
         .iter()
         .any(|(op, n)| *op == "matmul" && *n > 0));
 
-    // A custom op with no Vulkan forward runs its CPU forward.
+    // So does conv1d, another op of the backend without a kernel yet.
     let before = vulkan::fallback_count("conv1d");
     let x_c = Tensor::arange(0f32, 10., &Device::Cpu)?.reshape((1, 1, 10))?;
     let k_c = Tensor::new(&[[[1f32, -1., 0.5]]], &Device::Cpu)?;
@@ -527,5 +527,188 @@ fn seeded_random_numbers_repeat() -> Result<()> {
     assert_eq!(a, b);
     let u = Tensor::rand(2f32, 3., 1000, &device)?.to_vec1::<f32>()?;
     assert!(u.iter().all(|v| (2. ..3.).contains(v)));
+    Ok(())
+}
+
+/// index_select and gather with each kind of id (u8, u32, i64), on 8-, 16-, 32- and 64-bit values.
+#[test]
+fn ids_of_every_kind() -> Result<()> {
+    let device = dev()?;
+    let src = Tensor::arange(0u32, 24, &Device::Cpu)?.reshape((4, 6))?;
+    let sel = Tensor::new(&[3u32, 0, 2, 2, 1], &Device::Cpu)?;
+    let gat = Tensor::new(
+        &[[0u32, 5, 1], [1, 1, 4], [4, 2, 0], [3, 0, 5]],
+        &Device::Cpu,
+    )?;
+    for vdtype in [DType::U8, DType::F16, DType::F32, DType::I64] {
+        let c = src.to_dtype(vdtype)?;
+        let g = c.to_device(&device)?;
+        for idtype in [DType::U8, DType::U32, DType::I64] {
+            let sc = sel.to_dtype(idtype)?;
+            let sg = sc.to_device(&device)?;
+            agree(&c.index_select(&sc, 0)?, &g.index_select(&sg, 0)?, 0.)?;
+            let s1 = sc.narrow(0, 0, 4)?.to_dtype(idtype)?;
+            // The CPU needs a contiguous source; the device copies a strided one first.
+            agree(
+                &c.t()?.contiguous()?.index_select(&s1, 1)?,
+                &g.t()?.index_select(&s1.to_device(&device)?, 1)?,
+                0.,
+            )?;
+            let gc = gat.to_dtype(idtype)?;
+            // The same values through a transposed (strided) source on the device.
+            let g_strided = g.t()?.contiguous()?.t()?;
+            agree(
+                &c.gather(&gc, 1)?,
+                &g_strided.gather(&gc.to_device(&device)?, 1)?,
+                0.,
+            )?;
+            agree(
+                &c.gather(&gc, 1)?,
+                &g.gather(&gc.to_device(&device)?, 1)?,
+                0.,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Ids out of range give zero on the device, where the CPU reports an error; an id at its type's
+/// maximum gives zero on both.
+#[test]
+fn out_of_range_ids_give_zero() -> Result<()> {
+    let device = dev()?;
+    let c = Tensor::arange(1f32, 13., &Device::Cpu)?.reshape((4, 3))?;
+    let g = c.to_device(&device)?;
+    let ids = Tensor::new(&[1u32, 7, 0], &Device::Cpu)?;
+    assert!(c.index_select(&ids, 0).is_err());
+    let out = g
+        .index_select(&ids.to_device(&device)?, 0)?
+        .to_vec2::<f32>()?;
+    assert_eq!(out, [[4., 5., 6.], [0., 0., 0.], [1., 2., 3.]]);
+    let ids = Tensor::new(&[[0i64, 9, 2]], &Device::Cpu)?;
+    assert!(c.narrow(0, 0, 1)?.gather(&ids, 1).is_err());
+    let out = g
+        .narrow(0, 0, 1)?
+        .gather(&ids.to_device(&device)?, 1)?
+        .to_vec2::<f32>()?;
+    assert_eq!(out, [[1., 0., 3.]]);
+    let ids = Tensor::new(&[255u8, 1], &Device::Cpu)?;
+    agree(
+        &c.index_select(&ids, 0)?,
+        &g.index_select(&ids.to_device(&device)?, 0)?,
+        0.,
+    )?;
+    Ok(())
+}
+
+/// min, max, argmin and argmax skip NaN on the device, in short reductions (an invocation per
+/// output) and long ones (a workgroup, with subgroup operations where the device has them).
+#[test]
+fn nan_is_skipped_by_min_and_max() -> Result<()> {
+    let device = dev()?;
+    for len in [8usize, 1000] {
+        let mut rows = vec![f32::NAN; 3 * len];
+        for i in 0..len {
+            // Row 0: NaN first, then values; row 1: values with NaN between; row 2: NaN alone.
+            if i > 0 {
+                rows[i] = i as f32;
+            }
+            rows[len + i] = if i % 3 == 1 {
+                f32::NAN
+            } else {
+                (i as f32) - 2.5
+            };
+        }
+        let g = Tensor::from_vec(rows, (3, len), &device)?;
+        let max = g.max_keepdim(1)?.flatten_all()?.to_vec1::<f32>()?;
+        let min = g.min_keepdim(1)?.flatten_all()?.to_vec1::<f32>()?;
+        let argmax = g.argmax_keepdim(1)?.flatten_all()?.to_vec1::<u32>()?;
+        let argmin = g.argmin_keepdim(1)?.flatten_all()?.to_vec1::<u32>()?;
+        let last = if (len - 1) % 3 == 1 { len - 2 } else { len - 1 };
+        assert_eq!(
+            max,
+            [(len - 1) as f32, last as f32 - 2.5, f32::NEG_INFINITY],
+            "{len}"
+        );
+        assert_eq!(min, [1., -2.5, f32::INFINITY], "{len}");
+        assert_eq!(argmax, [(len - 1) as u32, last as u32, 0], "{len}");
+        assert_eq!(argmin, [1, 0, 0], "{len}");
+        // Sums propagate NaN.
+        let sum = g.sum_keepdim(1)?.flatten_all()?.to_vec1::<f32>()?;
+        assert!(sum.iter().all(|v| v.is_nan()));
+    }
+    Ok(())
+}
+
+/// Long reductions (past 128 elements: a workgroup per output, with subgroup operations where the
+/// device has them) of f16, bf16 and u8.
+#[test]
+fn long_reductions_of_narrow_types() -> Result<()> {
+    let device = dev()?;
+    let n = 1500;
+    let vals: Vec<f32> = (0..2 * n).map(|i| ((i * 37) % 101) as f32 / 16.).collect();
+    let base = Tensor::from_vec(vals, (2, n), &Device::Cpu)?;
+    for dtype in [DType::F16, DType::BF16] {
+        let c = base.to_dtype(dtype)?;
+        let g = c.to_device(&device)?;
+        // The device sums in f32: compare with an f32 sum of the same values, rounded once.
+        let want = c.to_dtype(DType::F32)?.sum_keepdim(1)?.to_dtype(dtype)?;
+        agree(&want, &g.sum_keepdim(1)?, 0.)?;
+        agree(&c.max_keepdim(1)?, &g.max_keepdim(1)?, 0.)?;
+        agree(&c.min_keepdim(1)?, &g.min_keepdim(1)?, 0.)?;
+        agree(&c.argmax_keepdim(1)?, &g.argmax_keepdim(1)?, 0.)?;
+        agree(&c.argmin_keepdim(1)?, &g.argmin_keepdim(1)?, 0.)?;
+        agree(&c.t()?.max_keepdim(0)?, &g.t()?.max_keepdim(0)?, 0.)?;
+    }
+    // u8: small values, so that the sums fit (the CPU checks for overflow in debug builds).
+    let small: Vec<u8> = (0..2 * 200).map(|i| ((i * 7) % 3) as u8).collect();
+    let c = Tensor::from_vec(small, (2, 200), &Device::Cpu)?;
+    let g = c.to_device(&device)?;
+    agree(&c.sum_keepdim(1)?, &g.sum_keepdim(1)?, 0.)?;
+    let c = base.affine(1., 0.)?.to_dtype(DType::U8)?;
+    let g = c.to_device(&device)?;
+    agree(&c.max_keepdim(1)?, &g.max_keepdim(1)?, 0.)?;
+    agree(&c.min_keepdim(1)?, &g.min_keepdim(1)?, 0.)?;
+    agree(&c.argmax_keepdim(1)?, &g.argmax_keepdim(1)?, 0.)?;
+    Ok(())
+}
+
+/// An in-place op without a kernel (scatter_set) reads the device's latest writes, and the ops
+/// after it read its result: the CPU round trip writes back into the same buffer, in order.
+#[test]
+fn in_place_fallback_is_ordered() -> Result<()> {
+    let device = dev()?;
+    let c = Tensor::zeros((3, 4), DType::F32, &Device::Cpu)?;
+    let g = Tensor::zeros((3, 4), DType::F32, &device)?;
+    // A device write recorded and not yet run...
+    let row = Tensor::new(&[[9f32, 9., 9., 9.]], &Device::Cpu)?;
+    c.slice_set(&row, 0, 1)?;
+    g.slice_set(&row.to_device(&device)?, 0, 1)?;
+    // ...then the fallback, in place...
+    let ids = Tensor::new(&[[2u32, 0, 1, 2]], &Device::Cpu)?;
+    let src = Tensor::new(&[[1f32, 2., 3., 4.]], &Device::Cpu)?;
+    c.scatter_set(&ids, &src, 0)?;
+    g.scatter_set(&ids.to_device(&device)?, &src.to_device(&device)?, 0)?;
+    // ...then device ops on its result.
+    agree(&(&c * 2.)?.sum_keepdim(0)?, &(&g * 2.)?.sum_keepdim(0)?, 0.)?;
+    agree(&c, &g, 0.)?;
+    Ok(())
+}
+
+#[test]
+fn powf_keeps_the_sign_of_negative_zero() -> Result<()> {
+    let device = dev()?;
+    let g = Tensor::new(&[-0f32, 0., -2., -0., -0.], &device)?;
+    let cubed = g.powf(3.)?.to_vec1::<f32>()?;
+    assert_eq!(cubed[0].to_bits(), (-0f32).to_bits());
+    assert_eq!(cubed[1].to_bits(), 0f32.to_bits());
+    assert_eq!(cubed[2], -8.);
+    let squared = g.powf(2.)?.to_vec1::<f32>()?;
+    assert_eq!(squared[0].to_bits(), 0f32.to_bits());
+    assert_eq!(g.powf(-1.)?.to_vec1::<f32>()?[0], f32::NEG_INFINITY);
+    let c = g.to_device(&Device::Cpu)?;
+    for e in [3., 2., -1., -2., 0.5, 0.] {
+        agree(&c.powf(e)?, &g.powf(e)?, 1e-6)?;
+    }
     Ok(())
 }

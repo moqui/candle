@@ -142,6 +142,11 @@ fn round_up(v: u64, to: u64) -> u64 {
     v.div_ceil(to) * to
 }
 
+/// The size a range for `size` bytes gets (and is bound at).
+pub(crate) fn rounded_size(size: u64) -> u64 {
+    round_up(size.max(1), ALIGN)
+}
+
 /// The size a dedicated block for `size` bytes gets: rounded up to a quarter of its power of two.
 fn size_class(size: u64) -> u64 {
     let p = 63 - size.leading_zeros() as u64;
@@ -252,7 +257,7 @@ impl Allocator {
         kind: MemKind,
         size: u64,
     ) -> Result<Range, vk::Result> {
-        let size = round_up(size.max(1), ALIGN);
+        let size = rounded_size(size);
         if size <= SMALL_MAX {
             let pool = &mut self.pools[kind as usize];
             for sb in pool.iter_mut() {
