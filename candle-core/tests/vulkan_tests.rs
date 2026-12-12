@@ -42,6 +42,15 @@ fn lists_devices() -> Result<()> {
     for (i, d) in devices.iter().enumerate() {
         assert_eq!(d.ordinal, i);
         assert!(!d.name.is_empty());
+        if let Some(pci) = &d.pci_address {
+            // domain:bus:device.function, as sysfs and lspci write it.
+            let parts: Vec<&str> = pci.split([':', '.']).collect();
+            assert_eq!(
+                parts.iter().map(|p| p.len()).collect::<Vec<_>>(),
+                [4, 2, 2, 1],
+                "{pci}"
+            );
+        }
     }
     // Discrete GPUs first, software devices last.
     let ranks: Vec<u32> = devices

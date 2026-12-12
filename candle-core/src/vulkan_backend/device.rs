@@ -105,12 +105,31 @@ fn create_instance() -> std::result::Result<Instance, String> {
             // The shaders are SPIR-V 1.5, for Vulkan 1.2.
             continue;
         }
+        // SAFETY: pd was returned by this instance.
+        let has_pci = unsafe { instance.enumerate_device_extension_properties(pd) }
+            .unwrap_or_default()
+            .iter()
+            .any(|e| {
+                e.extension_name_as_c_str()
+                    .is_ok_and(|n| n == ash::ext::pci_bus_info::NAME)
+            });
         let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
+        let mut pci = vk::PhysicalDevicePCIBusInfoPropertiesEXT::default();
         {
             let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props12);
-            // SAFETY: pd is a Vulkan 1.2 device of this instance; the chain outlives the call.
+            if has_pci {
+                props2 = props2.push_next(&mut pci);
+            }
+            // SAFETY: pd is a Vulkan 1.2 device of this instance, and the PCI structure is chained
+            // only where the device has its extension; the chain outlives the call.
             unsafe { instance.get_physical_device_properties2(pd, &mut props2) };
         }
+        let pci_address = has_pci.then(|| {
+            format!(
+                "{:04x}:{:02x}:{:02x}.{:x}",
+                pci.pci_domain, pci.pci_bus, pci.pci_device, pci.pci_function
+            )
+        });
         // SAFETY: pd was returned by this instance.
         let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
         let memory = mem
@@ -150,6 +169,7 @@ fn create_instance() -> std::result::Result<Instance, String> {
                     vk::api_version_patch(version),
                 ),
                 memory,
+                pci_address,
             },
         ));
     }
