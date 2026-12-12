@@ -346,7 +346,8 @@ pub(crate) struct DeviceInner {
     submitted: AtomicU64,
     /// The serial of the last batch known complete.
     completed: AtomicU64,
-    cache_path: Option<PathBuf>,
+    /// The file the pipeline cache is kept in, if any.
+    cache_path: Mutex<Option<PathBuf>>,
     cache_header: [u8; 32],
     pub(crate) rng: Mutex<(u64, rand::rngs::StdRng)>,
     /// Why the device takes no more work: a batch failed to submit, or the device was lost while
@@ -382,6 +383,61 @@ pub(crate) fn device(ordinal: usize) -> Result<Arc<DeviceInner>> {
     let d = Arc::new(DeviceInner::new(inst, *pd, info.clone())?);
     devices.insert(ordinal, d.clone());
     Ok(d)
+}
+
+/// The pipeline cache file named by [`set_pipeline_cache_path`]: `None` until it is called.
+static CACHE_PATH: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
+
+/// The pipeline cache file of device `ordinal`: the one [`set_pipeline_cache_path`] named, else the
+/// one `CANDLE_VULKAN_PIPELINE_CACHE` names, with `.N` added for device N past the first.
+fn cache_file(ordinal: usize) -> Option<PathBuf> {
+    let set = lock(&CACHE_PATH).clone();
+    let base = match set {
+        Some(path) => path,
+        None => std::env::var_os(PIPELINE_CACHE_ENV)
+            .filter(|p| !p.is_empty())
+            .map(PathBuf::from),
+    };
+    base.map(|mut p| {
+        if ordinal > 0 {
+            let mut name = p.file_name().unwrap_or_default().to_os_string();
+            name.push(format!(".{ordinal}"));
+            p.set_file_name(name);
+        }
+        p
+    })
+}
+
+/// A pipeline cache file's data, where it was written by the device and driver of `header`.
+fn read_cache(path: &std::path::Path, header: &[u8; 32]) -> Option<Vec<u8>> {
+    std::fs::read(path)
+        .ok()
+        .filter(|d| d.len() >= 32 && d[..32] == header[..])
+}
+
+/// Names the file every Vulkan device keeps its pipeline cache in (device N past the first with `.N`
+/// added to the name), in place of `CANDLE_VULKAN_PIPELINE_CACHE`; `None` keeps none. A device
+/// opened before the call loads the file now, merged into the pipelines it has built.
+pub fn set_pipeline_cache_path(path: Option<PathBuf>) {
+    *lock(&CACHE_PATH) = Some(path);
+    let devices: Vec<Arc<DeviceInner>> = lock(&DEVICES).values().cloned().collect();
+    for d in devices {
+        d.use_cache_file(cache_file(d.info.ordinal));
+    }
+}
+
+/// Writes the pipeline cache of every Vulkan device opened, each to its file if it has one (see
+/// [`set_pipeline_cache_path`]): for a program to call when it shuts down.
+pub fn save_pipeline_caches() -> Result<()> {
+    let devices: Vec<Arc<DeviceInner>> = lock(&DEVICES).values().cloned().collect();
+    let mut first_error = None;
+    for d in devices {
+        if let Err(e) = d.save_pipeline_cache() {
+            tracing::warn!("vulkan: {}: saving the pipeline cache: {e}", d.info.name);
+            first_error.get_or_insert(e);
+        }
+    }
+    first_error.map_or(Ok(()), Err)
 }
 
 /// A device of this ordinal of its own, not the one [`device`] shares, for tests that break it.
@@ -738,21 +794,10 @@ impl DeviceInner {
         cache_header[8..12].copy_from_slice(&props.vendor_id.to_le_bytes());
         cache_header[12..16].copy_from_slice(&props.device_id.to_le_bytes());
         cache_header[16..32].copy_from_slice(&props.pipeline_cache_uuid);
-        let cache_path = std::env::var_os(PIPELINE_CACHE_ENV)
-            .filter(|p| !p.is_empty())
-            .map(|p| {
-                let mut p = PathBuf::from(p);
-                if info.ordinal > 0 {
-                    let mut name = p.file_name().unwrap_or_default().to_os_string();
-                    name.push(format!(".{}", info.ordinal));
-                    p.set_file_name(name);
-                }
-                p
-            });
+        let cache_path = cache_file(info.ordinal);
         let initial = cache_path
             .as_ref()
-            .and_then(|p| std::fs::read(p).ok())
-            .filter(|d| d.len() >= 32 && d[..32] == cache_header)
+            .and_then(|p| read_cache(p, &cache_header))
             .unwrap_or_default();
         let cache_info = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
         // SAFETY: the initial data is this device's own cache data (its header checked above), or
@@ -798,7 +843,7 @@ impl DeviceInner {
             nonempty: AtomicBool::new(false),
             submitted: AtomicU64::new(0),
             completed: AtomicU64::new(0),
-            cache_path,
+            cache_path: Mutex::new(cache_path),
             cache_header,
             rng: Mutex::new((seed, rand::rngs::StdRng::seed_from_u64(seed))),
             lost: OnceLock::new(),
@@ -1523,7 +1568,7 @@ impl DeviceInner {
         let due = {
             let pipes = lock(&self.pipes);
             pipes.dirty
-                && self.cache_path.is_some()
+                && lock(&self.cache_path).is_some()
                 && pipes
                     .last_save
                     .is_none_or(|t| t.elapsed() > pipes.save_interval)
@@ -1541,10 +1586,39 @@ impl DeviceInner {
         lock(&self.pipes).save_interval = interval;
     }
 
-    /// Writes the pipeline cache to the file `CANDLE_VULKAN_PIPELINE_CACHE` names (with `.N` added
-    /// for device N past the first), if it names one.
+    /// Keeps the pipeline cache in `path` from now on: what the file holds (if this device and
+    /// driver wrote it) is merged into what the device has built, and the cache is written there at
+    /// sync points and by [`DeviceInner::save_pipeline_cache`].
+    fn use_cache_file(&self, path: Option<PathBuf>) {
+        if let Some(data) = path
+            .as_ref()
+            .and_then(|p| read_cache(p, &self.cache_header))
+        {
+            let info = vk::PipelineCacheCreateInfo::default().initial_data(&data);
+            let pipes = lock(&self.pipes);
+            // SAFETY: the data is this device's own cache data (its header checked); the new cache
+            // is merged into the device's, used under the pipes lock, then destroyed.
+            let merged = unsafe {
+                self.device
+                    .create_pipeline_cache(&info, None)
+                    .and_then(|from| {
+                        let r = self.device.merge_pipeline_caches(pipes.cache, &[from]);
+                        self.device.destroy_pipeline_cache(from, None);
+                        r
+                    })
+            };
+            if let Err(e) = merged {
+                tracing::warn!("vulkan: loading the pipeline cache: {e}");
+            }
+        }
+        *lock(&self.cache_path) = path;
+    }
+
+    /// Writes the pipeline cache to its file ([`set_pipeline_cache_path`], else the one
+    /// `CANDLE_VULKAN_PIPELINE_CACHE` names, with `.N` added for device N past the first), if it
+    /// has one.
     pub(crate) fn save_pipeline_cache(&self) -> Result<()> {
-        let Some(path) = &self.cache_path else {
+        let Some(path) = lock(&self.cache_path).clone() else {
             return Ok(());
         };
         let data = {
@@ -1562,7 +1636,7 @@ impl DeviceInner {
         let mut tmp = path.clone().into_os_string();
         tmp.push(format!(".tmp{}", std::process::id()));
         std::fs::write(&tmp, &data)
-            .and_then(|_| std::fs::rename(&tmp, path))
+            .and_then(|_| std::fs::rename(&tmp, &path))
             .map_err(|e| Error::Vulkan(format!("writing {}: {e}", path.display())))
     }
 }

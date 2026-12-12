@@ -60,13 +60,15 @@
 //!
 //! # The pipeline cache
 //!
-//! Pipelines are built when first used. Where `CANDLE_VULKAN_PIPELINE_CACHE` names a file, the
-//! driver's pipeline cache is loaded from it when the device is opened (if it was written by the
-//! same device and driver) and written back at a sync point (a read to the host, `synchronize`)
-//! when pipelines were built since it was last written and at least 2 s have passed since then.
-//! Pipelines built after the last sync point are written only by
-//! [`VulkanDevice::save_pipeline_cache`], which a program should call when it shuts down. Device
-//! `n` past the first uses the file name with `.n` added. lavapipe keeps no pipeline cache.
+//! Pipelines are built when first used. Where [`set_pipeline_cache_path`] or else
+//! `CANDLE_VULKAN_PIPELINE_CACHE` names a file, the driver's pipeline cache is loaded from it when
+//! the device is opened, or when the path is set for a device already open (if it was written by
+//! the same device and driver), and written back at a sync point (a read to the host,
+//! `synchronize`) when pipelines were built since it was last written and at least 2 s have passed
+//! since then. Pipelines built after the last sync point are written only by
+//! [`VulkanDevice::save_pipeline_cache`] or [`save_pipeline_caches`], which a program should call
+//! when it shuts down. Device `n` past the first uses the file name with `.n` added. lavapipe keeps
+//! no pipeline cache.
 //!
 //! # Validation
 //!
@@ -102,7 +104,7 @@ pub use crate::vulkan_shared::{
     fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
     VulkanDeviceType,
 };
-pub use device::list_devices;
+pub use device::{list_devices, save_pipeline_caches, set_pipeline_cache_path};
 pub use nn::RopeKind;
 
 /// The most dimensions a kernel takes after merging (the shaders' MAX_DIMS).
@@ -144,9 +146,9 @@ impl VulkanDevice {
         self.inner.reserved_bytes()
     }
 
-    /// Writes the pipeline cache to the file `CANDLE_VULKAN_PIPELINE_CACHE` names, if it names one
-    /// (with `.N` added for device N past the first). The backend also writes it at sync points
-    /// after new pipelines were built.
+    /// Writes the pipeline cache to its file ([`set_pipeline_cache_path`]'s, else the one
+    /// `CANDLE_VULKAN_PIPELINE_CACHE` names, with `.N` added for device N past the first), if it has
+    /// one. The backend also writes it at sync points after new pipelines were built.
     pub fn save_pipeline_cache(&self) -> Result<()> {
         self.inner.save_pipeline_cache()
     }
