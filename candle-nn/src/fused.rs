@@ -1122,6 +1122,8 @@ struct Attend<'a> {
     cap: usize,
     pos0: usize,
     scale: f32,
+    /// Each token's positions, `n` a row, or none for all up to its own.
+    sel: Option<(&'a [u32], usize)>,
 }
 
 impl Attend<'_> {
@@ -1147,17 +1149,25 @@ impl Attend<'_> {
     fn run(&self, ti: usize, kvh: usize, o: &mut [f32], scores: &mut Vec<f32>) {
         let (d, cap, hk) = (self.d, self.cap, self.hk);
         let group = self.heads / hk;
-        let len = self.pos0 + ti + 1;
+        let positions: Vec<usize> = match self.sel {
+            Some((sel, n)) => sel[ti * n..(ti + 1) * n]
+                .iter()
+                .filter(|&&j| j != u32::MAX)
+                .map(|&j| j as usize)
+                .collect(),
+            None => (0..self.pos0 + ti + 1).collect(),
+        };
+        let len = positions.len();
         let h0 = ti * self.heads + kvh * group;
         // The scores a row per head, then each head's softmax denominator.
         scores.clear();
         scores.resize(group * len + group, 0.0);
         let (scores, sums) = scores.split_at_mut(group * len);
-        for j in 0..len {
+        for (i, &j) in positions.iter().enumerate() {
             let kr = &self.cache[(kvh * cap + j) * d..(kvh * cap + j + 1) * d];
             for g in 0..group {
                 let qr = &self.q[(h0 + g) * d..(h0 + g + 1) * d];
-                scores[g * len + j] = dot(qr, kr) * self.scale;
+                scores[g * len + i] = dot(qr, kr) * self.scale;
             }
         }
         for (sc, sum) in scores.chunks_exact_mut(len).zip(sums.iter_mut()) {
@@ -1170,10 +1180,10 @@ impl Attend<'_> {
             *sum = l;
         }
         o.fill(0.0);
-        for j in 0..len {
+        for (i, &j) in positions.iter().enumerate() {
             let vr = &self.cache[((hk + kvh) * cap + j) * d..((hk + kvh) * cap + j + 1) * d];
             for (g, og) in o.chunks_exact_mut(d).enumerate() {
-                let p = scores[g * len + j];
+                let p = scores[g * len + i];
                 for (o, v) in og.iter_mut().zip(vr) {
                     *o += p * v;
                 }
@@ -1222,6 +1232,19 @@ pub fn attention_gated(
     pos0: usize,
     scale: f32,
 ) -> Result<Tensor> {
+    attention_gated_selected(q, cache, qg, pos0, scale, None)
+}
+
+/// [`attention_gated`] where each token sees only the positions of its row of `sel` `(T, n)` u32 (`u32::MAX` for none;
+/// each at most the token's own position), as a sparse attention's indexer picks them: QSA.
+pub fn attention_gated_selected(
+    q: &Tensor,
+    cache: &Tensor,
+    qg: &Tensor,
+    pos0: usize,
+    scale: f32,
+    sel: Option<&Tensor>,
+) -> Result<Tensor> {
     let (t, heads, d) = q.dims3()?;
     let (two, hk, cap, cd) = cache.dims4()?;
     if two != 2
@@ -1238,6 +1261,20 @@ pub fn attention_gated(
             qg.shape()
         )
     }
+    let sel = match sel {
+        Some(sel) => {
+            let (st, _) = sel.dims2()?;
+            if st != t || sel.dtype() != DType::U32 {
+                candle::bail!(
+                    "attention_gated: the selection {:?} {:?} is not (T, n) u32",
+                    sel.shape(),
+                    sel.dtype()
+                )
+            }
+            Some(sel.contiguous()?)
+        }
+        None => None,
+    };
     let op = AttentionGated {
         t,
         heads,
@@ -1246,6 +1283,7 @@ pub fn attention_gated(
         cap,
         pos0,
         scale,
+        sel,
     };
     q.contiguous()?
         .apply_op3_no_bwd(&cache.contiguous()?, &qg.contiguous()?, &op)
@@ -1259,6 +1297,8 @@ struct AttentionGated {
     cap: usize,
     pos0: usize,
     scale: f32,
+    /// Each token's positions `(T, n)` u32 (`u32::MAX` for none), or every position up to its own.
+    sel: Option<Tensor>,
 }
 
 impl candle::CustomOp3 for AttentionGated {
@@ -1288,8 +1328,13 @@ impl candle::CustomOp3 for AttentionGated {
             cap,
             pos0,
             scale,
+            ..
         } = *self;
         let mut out = vec![0f32; t * heads * d];
+        let sel_host = match &self.sel {
+            Some(sel) => Some(sel.flatten_all()?.to_vec1::<u32>()?),
+            None => None,
+        };
         let run = Attend {
             q,
             cache,
@@ -1300,6 +1345,9 @@ impl candle::CustomOp3 for AttentionGated {
             cap,
             pos0,
             scale,
+            sel: sel_host
+                .as_deref()
+                .map(|v| (v, if t == 0 { 0 } else { v.len() / t })),
         };
         // Each (token, key-value head) a task of the pool: the group of query heads that read that head, so each key
         // and value row is loaded once for all of them.
@@ -1340,6 +1388,7 @@ impl candle::CustomOp3 for AttentionGated {
             cap,
             pos0,
             scale,
+            ..
         } = *self;
         let dpl = match d {
             64 => 2,
@@ -1357,13 +1406,16 @@ impl candle::CustomOp3 for AttentionGated {
         let dev = s1.device.clone();
         // A prompt on the tensor cores (sm_80 and up), where a key/value head's query heads fill its 64 rows evenly.
         let group = heads / hk;
-        let tensor_cores = t >= ATTENTION_MMA_FROM && ATTENTION_MMA_ROWS.is_multiple_of(group) && {
-            use candle::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
-            let ctx = dev.cuda_stream().context().clone();
-            ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
-                .map(|major| major >= 8)
-                .unwrap_or(false)
-        };
+        let tensor_cores = self.sel.is_none()
+            && t >= ATTENTION_MMA_FROM
+            && ATTENTION_MMA_ROWS.is_multiple_of(group)
+            && {
+                use candle::cuda_backend::cudarc::driver::sys::CUdevice_attribute;
+                let ctx = dev.cuda_stream().context().clone();
+                ctx.attribute(CUdevice_attribute::CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR)
+                    .map(|major| major >= 8)
+                    .unwrap_or(false)
+            };
         let (q, qg) = (
             gpu::view(s1, l1, "attention_gated")?,
             gpu::view(s3, l3, "attention_gated")?,
@@ -1476,6 +1528,30 @@ impl candle::CustomOp3 for AttentionGated {
         b.arg(&c_i);
         b.arg(&p_i);
         b.arg(&scale);
+        // The selection, or a null pointer and 0 for every position.
+        let (sel_storage, sel_layout);
+        let sel_view;
+        let null = 0u64;
+        let n_sel_i: i32;
+        match &self.sel {
+            Some(sel) => {
+                (sel_storage, sel_layout) = sel.storage_and_layout();
+                let candle::Storage::Cuda(sel_cuda) = &*sel_storage else {
+                    candle::bail!("attention_gated: the selection must be on the device")
+                };
+                let Some((o1, o2)) = sel_layout.contiguous_offsets() else {
+                    candle::bail!("attention_gated: the selection must be contiguous")
+                };
+                n_sel_i = ((o2 - o1) / t.max(1)) as i32;
+                sel_view = sel_cuda.as_cuda_slice::<u32>()?.slice(o1..o2);
+                b.arg(&sel_view);
+            }
+            None => {
+                n_sel_i = 0;
+                b.arg(&null);
+            }
+        }
+        b.arg(&n_sel_i);
         let cfg = LaunchConfig {
             grid_dim: ((t * heads) as u32, 1, 1),
             block_dim: (256, 1, 1),

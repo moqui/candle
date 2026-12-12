@@ -268,6 +268,60 @@ fn attention_of(
         .flatten_all()?
         .max(0)?
         .to_scalar::<f32>()?;
+    // A selection: token ti sees the positions j up to its own with j % 3 != 1 (its own always), its row padded with
+    // u32::MAX, against the softmax over those alone.
+    let n = pos0 + t;
+    let keep = |ti: usize, j: usize| j == pos0 + ti || j % 3 != 1;
+    let mut rows = vec![u32::MAX; t * n];
+    for ti in 0..t {
+        let mut k = 0;
+        for j in 0..=pos0 + ti {
+            if keep(ti, j) {
+                rows[ti * n + k] = j as u32;
+                k += 1;
+            }
+        }
+    }
+    let sel = Tensor::from_vec(rows, (t, n), device)?;
+    let got_sel =
+        candle_nn::fused::attention_gated_selected(&q, &cache, &qg, pos0, scale, Some(&sel))?;
+    let mut want_sel = Vec::new();
+    for ti in 0..t {
+        let picks: Vec<u32> = (0..=pos0 + ti)
+            .filter(|&j| keep(ti, j))
+            .map(|j| j as u32)
+            .collect();
+        let picks = Tensor::new(picks.as_slice(), device)?;
+        for head in 0..h {
+            let kvh = head / (h / hk);
+            let qr = q.get(ti)?.get(head)?;
+            let keys = all_k
+                .narrow(1, kvh, 1)?
+                .squeeze(1)?
+                .contiguous()?
+                .index_select(&picks, 0)?;
+            let vals = all_v
+                .narrow(1, kvh, 1)?
+                .squeeze(1)?
+                .contiguous()?
+                .index_select(&picks, 0)?;
+            let s = (keys.matmul(&qr.unsqueeze(1)?)?.squeeze(1)? * scale as f64)?;
+            let p = candle_nn::ops::softmax_last_dim(&s.unsqueeze(0)?)?;
+            let o = p.matmul(&vals)?.squeeze(0)?;
+            let g = qg.get(ti)?.narrow(0, head * 2 * d + d, d)?;
+            want_sel.push((o * candle_nn::ops::sigmoid(&g)?)?);
+        }
+    }
+    let want_sel = Tensor::stack(&want_sel, 0)?.reshape((t, h * d))?;
+    let diff_sel = (&got_sel - &want_sel)?
+        .abs()?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(
+        diff_sel < tolerance,
+        "attention_gated_selected, {t} tokens of {h} heads of {d}, a cache of {dtype:?}: {diff_sel}"
+    );
     assert!(
         diff < tolerance,
         "attention_gated, {t} tokens of {h} heads of {d}, a cache of {dtype:?}: {diff}"

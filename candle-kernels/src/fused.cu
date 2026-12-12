@@ -311,10 +311,11 @@ extern "C" __global__ void kv_write_f8e4m3(__nv_fp8_e4m3 *cache, const float *k_
 // Causal attention of queries q (T, H, D) over the cache (2, Hk, cap, D): token t sees positions 0 ..= pos0 + t; query
 // head h reads key and value head h / (H / Hk). The output is multiplied by sigmoid of the head's gate (qg's second D
 // of each head) and written (T, H * D). One block of 8 warps per (token, head); each warp takes every eighth key with an
-// online softmax, and the warps are merged at the end. D is 32 * DPL; the cache's elements are C (f32 or f16).
+// online softmax, and the warps are merged at the end. D is 32 * DPL; the cache's elements are C (f32, f16 or e4m3).
+// With `sel` (T, n_sel), token t sees only the positions of its row (0xffffffff for none), as QSA picks them.
 template <int DPL, typename C>
 __device__ void attention_gated(const float *q, const C *cache, const float *qg, float *out, int T, int H, int Hk,
-                                int cap, int pos0, float scale) {
+                                int cap, int pos0, float scale, const uint32_t *sel, int n_sel) {
     constexpr int D = 32 * DPL;
     constexpr int WARPS = 8;
     const int t = blockIdx.x / H;
@@ -337,7 +338,13 @@ __device__ void attention_gated(const float *q, const C *cache, const float *qg,
     for (int i = 0; i < DPL; ++i) {
         acc[i] = 0.f;
     }
-    for (int j = warp; j < len; j += WARPS) {
+    const uint32_t *row = sel ? sel + (size_t)t * n_sel : nullptr;
+    const int n = sel ? n_sel : len;
+    for (int jj = warp; jj < n; jj += WARPS) {
+        const uint32_t j = row ? row[jj] : (uint32_t)jj;
+        if (j == 0xffffffffu) {
+            continue;
+        }
         const C *kr = keys + (size_t)j * D;
         float dot = 0.f;
 #pragma unroll
@@ -392,18 +399,19 @@ __device__ void attention_gated(const float *q, const C *cache, const float *qg,
 #define ATTN_KERNEL(DPL)                                                                                               \
     extern "C" __global__ void attention_gated_f32_d##DPL(const float *q, const float *cache, const float *qg,         \
                                                            float *out, int T, int H, int Hk, int cap, int pos0,        \
-                                                           float scale) {                                              \
-        attention_gated<DPL, float>(q, cache, qg, out, T, H, Hk, cap, pos0, scale);                                    \
+                                                           float scale, const uint32_t *sel, int n_sel) {              \
+        attention_gated<DPL, float>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel);                        \
     }                                                                                                                  \
     extern "C" __global__ void attention_gated_f16_d##DPL(const float *q, const __half *cache, const float *qg,        \
                                                            float *out, int T, int H, int Hk, int cap, int pos0,        \
-                                                           float scale) {                                              \
-        attention_gated<DPL, __half>(q, cache, qg, out, T, H, Hk, cap, pos0, scale);                                   \
+                                                           float scale, const uint32_t *sel, int n_sel) {              \
+        attention_gated<DPL, __half>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel);                       \
     }                                                                                                                  \
     extern "C" __global__ void attention_gated_f8e4m3_d##DPL(const float *q, const __nv_fp8_e4m3 *cache,              \
                                                               const float *qg, float *out, int T, int H, int Hk,       \
-                                                              int cap, int pos0, float scale) {                        \
-        attention_gated<DPL, __nv_fp8_e4m3>(q, cache, qg, out, T, H, Hk, cap, pos0, scale);                            \
+                                                              int cap, int pos0, float scale, const uint32_t *sel,     \
+                                                              int n_sel) {                                             \
+        attention_gated<DPL, __nv_fp8_e4m3>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel);                \
     }
 
 ATTN_KERNEL(2)
