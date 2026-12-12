@@ -28,6 +28,8 @@ pub(crate) const PUSH_BYTES: usize = 128;
 const STAGING_CHUNK: u64 = 16 << 20;
 /// The environment variable naming the pipeline cache file.
 const PIPELINE_CACHE_ENV: &str = "CANDLE_VULKAN_PIPELINE_CACHE";
+/// The least time between two writes of the pipeline cache at sync points.
+const DEFAULT_SAVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
 
 pub(crate) fn vk_error(what: &str, e: vk::Result) -> Error {
     Error::Vulkan(format!("{what}: {e}"))
@@ -189,11 +191,16 @@ pub(crate) struct Caps {
     pub(crate) storage16: bool,
     pub(crate) subgroup_basic: bool,
     pub(crate) subgroup_arithmetic: bool,
+    /// Subgroup arithmetic on 8-, 16- and 64-bit integers and f16 (`shaderSubgroupExtendedTypes`).
+    pub(crate) subgroup_extended_types: bool,
     /// The subgroup size to require of the subgroup kernels, where the device lets it be set.
     pub(crate) required_subgroup_size: Option<u32>,
     pub(crate) full_subgroups: bool,
     pub(crate) max_groups_x: u32,
-    pub(crate) max_storage_range: u64,
+    /// The largest buffer a tensor can have: the least of maxBufferSize, maxStorageBufferRange and
+    /// maxMemoryAllocationSize, and the name of the limit that sets it.
+    pub(crate) max_buffer: u64,
+    pub(crate) max_buffer_limit: &'static str,
 }
 
 impl Caps {
@@ -211,6 +218,10 @@ impl Caps {
             (k::NEEDS_FLOAT64, self.float64),
             (k::NEEDS_SUBGROUP_BASIC, self.subgroup_basic),
             (k::NEEDS_SUBGROUP_ARITHMETIC, self.subgroup_arithmetic),
+            (
+                k::NEEDS_SUBGROUP_EXTENDED_TYPES,
+                self.subgroup_extended_types,
+            ),
         ];
         let mut rest = needs;
         for (bit, ok) in have {
@@ -250,6 +261,8 @@ struct Pipelines {
     /// Pipelines were created since the cache was last saved.
     dirty: bool,
     last_save: Option<std::time::Instant>,
+    /// The least time between two saves at sync points.
+    save_interval: std::time::Duration,
 }
 
 pub(crate) struct DeviceInner {
@@ -275,6 +288,13 @@ pub(crate) struct DeviceInner {
     cache_path: Option<PathBuf>,
     cache_header: [u8; 32],
     pub(crate) rng: Mutex<(u64, rand::rngs::StdRng)>,
+    /// Why the device takes no more work: a batch failed to submit, or the device was lost while
+    /// work was pending, so the results of ops already returned are not there. Like CUDA's sticky
+    /// errors, every later op fails with it.
+    lost: OnceLock<String>,
+    /// Test-only: the next submission fails as if the driver had refused it.
+    #[cfg(test)]
+    fail_next_submit: AtomicBool,
 }
 
 // SAFETY: the Vulkan handles are identifiers whose use the mutexes order (the queue and the command
@@ -301,6 +321,21 @@ pub(crate) fn device(ordinal: usize) -> Result<Arc<DeviceInner>> {
     let d = Arc::new(DeviceInner::new(&inst.instance, *pd, info.clone())?);
     devices.insert(ordinal, d.clone());
     Ok(d)
+}
+
+/// A device of this ordinal of its own, not the one [`device`] shares, for tests that break it.
+#[cfg(test)]
+pub(crate) fn private_device(ordinal: usize) -> Result<Arc<DeviceInner>> {
+    let inst = instance()?;
+    let (pd, info) = inst
+        .devices
+        .get(ordinal)
+        .ok_or_else(|| Error::Vulkan(format!("no Vulkan device {ordinal}")))?;
+    Ok(Arc::new(DeviceInner::new(
+        &inst.instance,
+        *pd,
+        info.clone(),
+    )?))
 }
 
 /// The first memory type the buffer accepts that has the first set of `wanted` flags any type has
@@ -367,6 +402,20 @@ impl DeviceInner {
                 .required_subgroup_size_stages
                 .contains(vk::ShaderStageFlags::COMPUTE);
         let full_subgroups = api13 && f13.compute_full_subgroups == vk::TRUE;
+        // The largest buffer: maxBufferSize is a Vulkan 1.3 limit; every tensor is bound whole as a
+        // storage buffer and is one allocation (or a piece of one).
+        let max_buffer_size = if api13 { p13.max_buffer_size } else { u64::MAX };
+        let (max_buffer, max_buffer_limit) = [
+            (max_buffer_size, "maxBufferSize"),
+            (
+                limits.max_storage_buffer_range as u64,
+                "maxStorageBufferRange",
+            ),
+            (p11.max_memory_allocation_size, "maxMemoryAllocationSize"),
+        ]
+        .into_iter()
+        .min_by_key(|(v, _)| *v)
+        .expect("three limits");
         let caps = Caps {
             int8: f12.shader_int8 == vk::TRUE,
             int16: base.shader_int16 == vk::TRUE,
@@ -383,13 +432,15 @@ impl DeviceInner {
                 && p11.subgroup_supported_operations.contains(
                     vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
                 ),
+            subgroup_extended_types: f12.shader_subgroup_extended_types == vk::TRUE,
             // The largest size fills the most of a workgroup of 256 with whole subgroups (wave64 on
             // AMD).
             required_subgroup_size: (size_control && p13.max_subgroup_size <= 128)
                 .then_some(p13.max_subgroup_size),
             full_subgroups,
             max_groups_x: limits.max_compute_work_group_count[0].min(65535),
-            max_storage_range: limits.max_storage_buffer_range as u64,
+            max_buffer,
+            max_buffer_limit,
         };
 
         // SAFETY: pd belongs to this instance.
@@ -406,7 +457,8 @@ impl DeviceInner {
         let mut e12 = vk::PhysicalDeviceVulkan12Features::default()
             .storage_buffer8_bit_access(caps.storage8)
             .shader_int8(caps.int8)
-            .shader_float16(caps.float16);
+            .shader_float16(caps.float16)
+            .shader_subgroup_extended_types(caps.subgroup_extended_types);
         let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(size_control)
             .compute_full_subgroups(full_subgroups);
@@ -501,13 +553,7 @@ impl DeviceInner {
                 false,
             ),
         };
-        // maxBufferSize is a Vulkan 1.3 limit; before it, the storage range bounds a block.
-        let max_buffer = if api13 { p13.max_buffer_size } else { u64::MAX };
-        let alloc = Allocator::new(
-            [device_type, staging_type],
-            [uma, true],
-            max_buffer.min(caps.max_storage_range),
-        );
+        let alloc = Allocator::new([device_type, staging_type], [uma, true], caps.max_buffer);
 
         // Descriptor set and pipeline layouts, by the number of storage buffers.
         let mut set_layouts = Vec::new();
@@ -603,6 +649,7 @@ impl DeviceInner {
                 pipelines: HashMap::new(),
                 dirty: false,
                 last_save: None,
+                save_interval: DEFAULT_SAVE_INTERVAL,
             }),
             recording: AtomicU64::new(1),
             nonempty: AtomicBool::new(false),
@@ -611,12 +658,45 @@ impl DeviceInner {
             cache_path,
             cache_header,
             rng: Mutex::new((seed, rand::rngs::StdRng::seed_from_u64(seed))),
+            lost: OnceLock::new(),
+            #[cfg(test)]
+            fail_next_submit: AtomicBool::new(false),
         })
     }
 
     /// The kernel of this name, where the device can run it.
     pub(crate) fn kernel(&self, name: &str) -> Option<&'static candle_vulkan_kernels::Kernel> {
         candle_vulkan_kernels::get(name).filter(|k| self.caps.supports(k.needs))
+    }
+
+    /// The error every op gets once the device has lost work ([`DeviceInner::mark_lost`]).
+    fn check_lost(&self) -> Result<()> {
+        match self.lost.get() {
+            None => Ok(()),
+            Some(why) => Err(Error::Vulkan(format!(
+                "{}: the device takes no more work since {why}; the results of the ops recorded \
+                 before then were lost",
+                self.info.name
+            ))),
+        }
+    }
+
+    /// Records that recorded work was lost, so that every later op fails (the first reason is
+    /// kept).
+    fn mark_lost(&self, why: String) {
+        if self.lost.set(why).is_ok() {
+            tracing::error!(
+                "vulkan: {}: {}; every later op on it fails",
+                self.info.name,
+                self.lost.get().expect("just set")
+            );
+        }
+    }
+
+    /// Test-only: the next submission fails as if the driver had refused it.
+    #[cfg(test)]
+    pub(crate) fn fail_next_submit(&self) {
+        self.fail_next_submit.store(true, Ordering::SeqCst);
     }
 
     // -- Memory -----------------------------------------------------------------------------------
@@ -626,12 +706,12 @@ impl DeviceInner {
         // A buffer is bound whole, at its rounded size, so that is what must fit the device's
         // limit.
         let bound = super::memory::rounded_size(size);
-        if bound > self.caps.max_storage_range {
+        if bound > self.caps.max_buffer {
             return Err(Error::Vulkan(format!(
-                "{}: a tensor of {size} bytes is larger than this device's largest storage buffer \
-                 (maxStorageBufferRange, {} bytes); the Vulkan backend binds each tensor as one \
-                 storage buffer",
-                self.info.name, self.caps.max_storage_range
+                "{}: a tensor of {size} bytes ({bound} rounded up to a multiple of 256) is larger \
+                 than this device's largest buffer ({}, {} bytes); the Vulkan backend keeps each \
+                 tensor in one buffer and binds it whole",
+                self.info.name, self.caps.max_buffer_limit, self.caps.max_buffer
             )));
         }
         for attempt in 0..3 {
@@ -797,6 +877,7 @@ impl DeviceInner {
         groups: [u32; 2],
     ) -> Result<()> {
         debug_assert!(push.len() * 4 <= PUSH_BYTES);
+        self.check_lost()?;
         let n = buffers.len();
         let pipeline = self.pipeline(kernel, spec, n)?;
         let mut exec = lock(&self.exec);
@@ -869,6 +950,7 @@ impl DeviceInner {
         if size == 0 {
             return Ok(());
         }
+        self.check_lost()?;
         let mut exec = lock(&self.exec);
         self.begin(&mut exec)?;
         let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
@@ -889,6 +971,7 @@ impl DeviceInner {
 
     /// Records the zeroing of a whole buffer.
     pub(crate) fn zero(&self, dst: &Buffer) -> Result<()> {
+        self.check_lost()?;
         let mut exec = lock(&self.exec);
         self.begin(&mut exec)?;
         let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
@@ -934,6 +1017,10 @@ impl DeviceInner {
                 self.retire_done(exec, false)
             }
             Err(e) => {
+                self.mark_lost(format!(
+                    "a batch of {} commands failed ({e})",
+                    batch.commands
+                ));
                 self.abandon(exec, batch);
                 Err(e)
             }
@@ -972,6 +1059,14 @@ impl DeviceInner {
                 .map_err(|e| vk_error("creating a fence", e))?
             }
         };
+        #[cfg(test)]
+        if self.fail_next_submit.swap(false, Ordering::SeqCst) {
+            exec.spare_fences.push(fence);
+            return Err(vk_error(
+                "submitting to the queue",
+                vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+            ));
+        }
         let cmds = [cmd];
         let submit = vk::SubmitInfo::default().command_buffers(&cmds);
         // SAFETY: the queue is used under the exec lock; the command buffer is executable and the
@@ -985,8 +1080,9 @@ impl DeviceInner {
     }
 
     /// Puts away a batch that could not be submitted. None of its commands ran: the op that
-    /// recorded the last of them gets the error, and the tensors those commands were to write keep
-    /// whatever they held. Its command buffer and descriptor pools are reset for reuse, and its
+    /// recorded the last of them gets the error, the tensors those commands were to write keep
+    /// whatever they held, and the device is marked lost ([`DeviceInner::mark_lost`]), so that
+    /// every later op fails rather than read them. Its command buffer and descriptor pools are reset for reuse, and its
     /// serial is retired once every earlier batch has completed, so that `completed` still means
     /// that every batch up to it is done, and the buffers released against it (its staging ones
     /// among them, which no other batch uses) go back to the pool. If the earlier batches cannot be
@@ -1031,12 +1127,19 @@ impl DeviceInner {
             if wait {
                 // SAFETY: the fence was submitted with the batch and is waited on under the exec
                 // lock.
-                unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
-                    .map_err(|e| vk_error("waiting for the GPU", e))?;
+                if let Err(e) = unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) } {
+                    self.mark_lost(format!("waiting for the GPU failed ({e})"));
+                    return Err(vk_error("waiting for the GPU", e));
+                }
             } else {
                 // SAFETY: as above.
-                let done = unsafe { self.device.get_fence_status(fence) }
-                    .map_err(|e| vk_error("checking a fence", e))?;
+                let done = match unsafe { self.device.get_fence_status(fence) } {
+                    Ok(done) => done,
+                    Err(e) => {
+                        self.mark_lost(format!("checking a fence failed ({e})"));
+                        return Err(vk_error("checking a fence", e));
+                    }
+                };
                 if !done {
                     break;
                 }
@@ -1072,6 +1175,7 @@ impl DeviceInner {
 
     /// Submits what is recorded and waits until the device has run everything.
     pub(crate) fn wait_idle(&self) -> Result<()> {
+        self.check_lost()?;
         {
             let mut exec = lock(&self.exec);
             self.submit(&mut exec)?;
@@ -1095,6 +1199,7 @@ impl DeviceInner {
         if data.is_empty() {
             return Ok(());
         }
+        self.check_lost()?;
         if dst.is_mapped() {
             if !fresh {
                 self.wait_idle()?;
@@ -1138,6 +1243,7 @@ impl DeviceInner {
         offset: u64,
         len: usize,
     ) -> Result<Vec<u8>> {
+        self.check_lost()?;
         let mut out = vec![0u8; len];
         if len == 0 {
             return Ok(out);
@@ -1249,13 +1355,19 @@ impl DeviceInner {
                 && self.cache_path.is_some()
                 && pipes
                     .last_save
-                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2))
+                    .is_none_or(|t| t.elapsed() > pipes.save_interval)
         };
         if due {
             if let Err(e) = self.save_pipeline_cache() {
                 tracing::warn!("vulkan: saving the pipeline cache: {e}");
             }
         }
+    }
+
+    /// Sets the least time between two writes of the pipeline cache at sync points (2 s unless
+    /// set), for tests.
+    pub(crate) fn set_cache_save_interval(&self, interval: std::time::Duration) {
+        lock(&self.pipes).save_interval = interval;
     }
 
     /// Writes the pipeline cache to the file `CANDLE_VULKAN_PIPELINE_CACHE` names (with `.N` added

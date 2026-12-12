@@ -19,15 +19,24 @@
 //!
 //! # Limits
 //!
-//! - **Tensor size.** A tensor is one storage buffer, bound whole, so it can be no larger than the
-//!   device's `maxStorageBufferRange`: 4 GiB less one byte on NVIDIA and RADV, 128 MiB on
-//!   lavapipe. Allocating a larger one fails with an error naming the limit. Splitting the binding,
-//!   or keeping such tensors on the host, is for a later version.
+//! - **Tensor size.** A tensor is one buffer in one allocation, bound whole as a storage buffer, so
+//!   its size rounded up to 256 bytes can be no larger than the least of the device's
+//!   `maxBufferSize`, `maxStorageBufferRange` and `maxMemoryAllocationSize`: 4 GiB less a few bytes
+//!   on NVIDIA and RADV, 128 MiB on lavapipe. Allocating a larger one fails with an error naming
+//!   the limit. Splitting the binding, or keeping such tensors on the host, is for a later version.
 //! - **Offsets and counts** are 32-bit in the kernels; an op past that runs on the CPU.
 //! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32);
 //!   copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
 //!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
 //!   used, and its ops run on the CPU.
+//!
+//! # Errors
+//!
+//! An op's commands run after it returns, when their batch is submitted. If a submission fails (or
+//! the device is lost while work is pending), the results of the ops in it are not there: the op
+//! whose recording submitted the batch gets the error, and the device is marked lost, so that every
+//! later op on it, and every read, fails too rather than see stale data (as CUDA's errors are
+//! sticky). The process must open the device again, which it can only do by restarting.
 //!
 //! # Where results differ from the CPU's
 //!
@@ -128,6 +137,13 @@ impl VulkanDevice {
     /// after new pipelines were built.
     pub fn save_pipeline_cache(&self) -> Result<()> {
         self.inner.save_pipeline_cache()
+    }
+
+    /// Sets the least time between two writes of the pipeline cache at sync points (2 s unless
+    /// set). For tests, which cannot rely on timing.
+    #[doc(hidden)]
+    pub fn set_pipeline_cache_save_interval(&self, interval: std::time::Duration) {
+        self.inner.set_cache_save_interval(interval)
     }
 
     fn alloc_storage(&self, count: usize, dtype: DType) -> Result<VulkanStorage> {
@@ -1353,6 +1369,42 @@ impl BackendDevice for VulkanDevice {
 
     fn synchronize(&self) -> Result<()> {
         self.inner.wait_idle()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Device, Tensor};
+
+    /// A failed submission loses the work recorded before it: the op that submitted gets the
+    /// error, and every later op and read on the device fails too, rather than read stale data.
+    #[test]
+    fn a_failed_submit_is_sticky() -> Result<()> {
+        let ordinal = std::env::var("CANDLE_VULKAN_DEVICE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let inner = device::private_device(ordinal)?;
+        let device = Device::Vulkan(VulkanDevice {
+            inner: inner.clone(),
+        });
+        let x = Tensor::arange(0f32, 8., &device)?;
+        let y = (x.exp()? + 1.)?;
+        assert_eq!(y.to_vec1::<f32>()?.len(), 8);
+        // Work recorded, then a submission that fails.
+        let z = (&y * 2.)?;
+        inner.fail_next_submit();
+        let err = device.synchronize().unwrap_err().to_string();
+        assert!(err.contains("submitting"), "{err}");
+        // z's result was lost: reading it fails, as does every later op.
+        let err = z.to_vec1::<f32>().unwrap_err().to_string();
+        assert!(err.contains("no more work"), "{err}");
+        assert!((&y + 1.).is_err());
+        assert!(Tensor::zeros(4, DType::F32, &device).is_err());
+        assert!(Tensor::new(&[1f32, 2.], &device).is_err());
+        assert!(device.synchronize().is_err());
+        Ok(())
     }
 }
 

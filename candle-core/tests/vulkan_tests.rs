@@ -250,9 +250,10 @@ fn dense_ops_run_natively() -> Result<()> {
 #[test]
 fn ops_without_kernels_fall_back() -> Result<()> {
     let device = dev()?;
+    // An f64 product: the kernels compute in f32, f16 and bf16.
     let before = vulkan::fallback_count("matmul");
-    let a_c = Tensor::arange(0f32, 12., &Device::Cpu)?.reshape((3, 4))?;
-    let b_c = Tensor::arange(0f32, 8., &Device::Cpu)?.reshape((4, 2))?;
+    let a_c = Tensor::arange(0f64, 12., &Device::Cpu)?.reshape((3, 4))?;
+    let b_c = Tensor::arange(0f64, 8., &Device::Cpu)?.reshape((4, 2))?;
     let a = a_c.to_device(&device)?;
     let b = b_c.to_device(&device)?;
     let m = a.matmul(&b)?;
@@ -273,15 +274,10 @@ fn ops_without_kernels_fall_back() -> Result<()> {
     agree(&x_c.conv1d(&k_c, 0, 1, 1, 1)?, &y, 1e-6)?;
     assert!(vulkan::fallback_count("conv1d") > before);
 
-    // An f64 product falls back; an f64 copy does not need to (it only moves 64-bit elements).
-    let d = a_c.to_dtype(DType::F64)?.to_device(&device)?;
-    agree(
-        &a_c.to_dtype(DType::F64)?.t()?.contiguous()?,
-        &d.t()?.contiguous()?,
-        0.,
-    )?;
-    let d_c = a_c.to_dtype(DType::F64)?;
-    agree(&d_c.matmul(&d_c.t()?)?, &d.matmul(&d.t()?)?, 0.)?;
+    // An f64 copy does not need to fall back (it only moves 64-bit elements).
+    let before = vulkan::fallback_count("copy_strided_src");
+    agree(&a_c.t()?.contiguous()?, &a.t()?.contiguous()?, 0.)?;
+    assert_eq!(vulkan::fallback_count("copy_strided_src"), before);
     Ok(())
 }
 
@@ -534,6 +530,10 @@ fn seeded_random_numbers_repeat() -> Result<()> {
 #[test]
 fn ids_of_every_kind() -> Result<()> {
     let device = dev()?;
+    let before = [
+        vulkan::fallback_count("index_select"),
+        vulkan::fallback_count("gather"),
+    ];
     let src = Tensor::arange(0u32, 24, &Device::Cpu)?.reshape((4, 6))?;
     let sel = Tensor::new(&[3u32, 0, 2, 2, 1], &Device::Cpu)?;
     let gat = Tensor::new(
@@ -569,6 +569,12 @@ fn ids_of_every_kind() -> Result<()> {
             )?;
         }
     }
+    // Every case ran its kernel, none on the CPU.
+    let after = [
+        vulkan::fallback_count("index_select"),
+        vulkan::fallback_count("gather"),
+    ];
+    assert_eq!(before, after);
     Ok(())
 }
 
@@ -688,7 +694,10 @@ fn in_place_fallback_is_ordered() -> Result<()> {
     let ids = Tensor::new(&[[2u32, 0, 1, 2]], &Device::Cpu)?;
     let src = Tensor::new(&[[1f32, 2., 3., 4.]], &Device::Cpu)?;
     c.scatter_set(&ids, &src, 0)?;
+    let before = vulkan::fallback_count("scatter_set");
     g.scatter_set(&ids.to_device(&device)?, &src.to_device(&device)?, 0)?;
+    // It did run on the CPU (else this test shows nothing of the round trip's order).
+    assert!(vulkan::fallback_count("scatter_set") > before);
     // ...then device ops on its result.
     agree(&(&c * 2.)?.sum_keepdim(0)?, &(&g * 2.)?.sum_keepdim(0)?, 0.)?;
     agree(&c, &g, 0.)?;
@@ -710,5 +719,56 @@ fn powf_keeps_the_sign_of_negative_zero() -> Result<()> {
     for e in [3., 2., -1., -2., 0.5, 0.] {
         agree(&c.powf(e)?, &g.powf(e)?, 1e-6)?;
     }
+    Ok(())
+}
+
+/// powf's cases where GPUs' pow (exp2(y * log2(x)) on most) gives NaN and Rust gives 1: 1 and -1 to
+/// an infinite power, 1 to NaN, and anything to the power 0.
+#[test]
+fn powf_of_one_and_infinity() -> Result<()> {
+    let device = dev()?;
+    let xs = [
+        1f32,
+        -1.,
+        2.,
+        0.5,
+        -2.,
+        -0.5,
+        f32::INFINITY,
+        f32::NAN,
+        0.,
+        -0.,
+    ];
+    let c = Tensor::new(&xs, &Device::Cpu)?;
+    let g = c.to_device(&device)?;
+    for e in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN, 0., 1., -0.] {
+        let want = c.powf(e)?.to_vec1::<f32>()?;
+        let got = g.powf(e)?.to_vec1::<f32>()?;
+        for (i, (w, v)) in want.iter().zip(&got).enumerate() {
+            let same = (w.is_nan() && v.is_nan()) || w == v;
+            assert!(same, "{}^{e}: cpu {w}, vulkan {v}", xs[i]);
+        }
+    }
+    Ok(())
+}
+
+/// A tensor larger than the device's largest buffer fails, naming the limit that applies.
+#[test]
+fn over_limit_allocation_names_the_limit() -> Result<()> {
+    let device = dev()?;
+    let err = Tensor::zeros(1usize << 32, DType::U8, &device)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        [
+            "maxBufferSize",
+            "maxStorageBufferRange",
+            "maxMemoryAllocationSize"
+        ]
+        .iter()
+        .any(|l| err.contains(l)),
+        "{err}"
+    );
+    assert!(err.contains("256"), "{err}");
     Ok(())
 }
