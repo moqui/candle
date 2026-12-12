@@ -1347,7 +1347,7 @@ impl candle::CustomOp3 for AttentionGated {
             scale,
             sel: sel_host
                 .as_deref()
-                .map(|v| (v, if t == 0 { 0 } else { v.len() / t })),
+                .map(|v| (v, v.len().checked_div(t).unwrap_or(0))),
         };
         // Each (token, key-value head) a task of the pool: the group of query heads that read that head, so each key
         // and value row is loaded once for all of them.
