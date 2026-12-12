@@ -250,19 +250,18 @@ fn dense_ops_run_natively() -> Result<()> {
 #[test]
 fn ops_without_kernels_fall_back() -> Result<()> {
     let device = dev()?;
-    // An f64 product: the kernels compute in f32, f16 and bf16.
-    let before = vulkan::fallback_count("matmul");
-    let a_c = Tensor::arange(0f64, 12., &Device::Cpu)?.reshape((3, 4))?;
-    let b_c = Tensor::arange(0f64, 8., &Device::Cpu)?.reshape((4, 2))?;
+    // max_pool2d, an op of the backend without a kernel yet. (Products have kernels, and the
+    // product tests check that none falls back, so this test leaves them alone.)
+    let before = vulkan::fallback_count("max_pool2d");
+    let a_c = Tensor::arange(0f64, 32., &Device::Cpu)?.reshape((1, 2, 4, 4))?;
     let a = a_c.to_device(&device)?;
-    let b = b_c.to_device(&device)?;
-    let m = a.matmul(&b)?;
-    assert!(m.device().same_device(&device));
-    agree(&a_c.matmul(&b_c)?, &m, 0.)?;
-    assert!(vulkan::fallback_count("matmul") > before);
+    let p = a.max_pool2d(2)?;
+    assert!(p.device().same_device(&device));
+    agree(&a_c.max_pool2d(2)?, &p, 0.)?;
+    assert!(vulkan::fallback_count("max_pool2d") > before);
     assert!(vulkan::fallback_counts()
         .iter()
-        .any(|(op, n)| *op == "matmul" && *n > 0));
+        .any(|(op, n)| *op == "max_pool2d" && *n > 0));
 
     // So does conv1d, another op of the backend without a kernel yet.
     let before = vulkan::fallback_count("conv1d");
@@ -276,6 +275,8 @@ fn ops_without_kernels_fall_back() -> Result<()> {
 
     // An f64 copy does not need to fall back (it only moves 64-bit elements).
     let before = vulkan::fallback_count("copy_strided_src");
+    let a_c = a_c.reshape((8, 4))?;
+    let a = a.reshape((8, 4))?;
     agree(&a_c.t()?.contiguous()?, &a.t()?.contiguous()?, 0.)?;
     assert_eq!(vulkan::fallback_count("copy_strided_src"), before);
     Ok(())
@@ -770,5 +771,137 @@ fn over_limit_allocation_names_the_limit() -> Result<()> {
         "{err}"
     );
     assert!(err.contains("256"), "{err}");
+    Ok(())
+}
+
+/// Values in [-1, 1) from a seed, the same on every run.
+fn pseudo_random(shape: &[usize], seed: u64) -> Result<Tensor> {
+    let n: usize = shape.iter().product();
+    let mut x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+    let v: Vec<f32> = (0..n)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            ((x >> 40) as f32 / (1u64 << 24) as f32) * 2. - 1.
+        })
+        .collect();
+    Tensor::from_vec(v, shape, &Device::Cpu)
+}
+
+/// A product on the device against the CPU's in f32 of the same (rounded) values, rounded once to
+/// the dtype: the device accumulates in f32 and rounds once.
+fn product_agrees(lhs: &Tensor, rhs: &Tensor, device: &Device, what: &str) -> Result<()> {
+    let dtype = lhs.dtype();
+    // The CPU takes fewer layouts (and at most two batch dimensions): its operands are made
+    // contiguous, with their batch dimensions in one.
+    let rank = lhs.rank();
+    let (m, k, n) = (lhs.dim(rank - 2)?, lhs.dim(rank - 1)?, rhs.dim(rank - 1)?);
+    let b: usize = lhs.dims()[..rank - 2].iter().product();
+    let want = lhs
+        .to_dtype(DType::F32)?
+        .contiguous()?
+        .reshape((b, m, k))?
+        .matmul(&rhs.to_dtype(DType::F32)?.contiguous()?.reshape((b, k, n))?)?
+        .to_dtype(dtype)?
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    let got = lhs.to_device(device)?.matmul(&rhs.to_device(device)?)?;
+    assert_eq!(got.dtype(), dtype, "{what}");
+    let got = got
+        .to_device(&Device::Cpu)?
+        .to_dtype(DType::F64)?
+        .flatten_all()?
+        .to_vec1::<f64>()?;
+    assert_eq!(want.len(), got.len(), "{what}");
+    // f32: the order of the sums; f16 and bf16: one rounding either side of the exact sum.
+    let tol = match dtype {
+        DType::F32 => 1e-5,
+        DType::F16 => 2e-3,
+        _ => 1.6e-2,
+    };
+    for (i, (w, g)) in want.iter().zip(&got).enumerate() {
+        assert!(
+            (w - g).abs() <= tol * w.abs().max(1.0),
+            "{what} {dtype:?}: element {i}: want {w}, vulkan {g}"
+        );
+    }
+    Ok(())
+}
+
+/// Products of every shape class (one row and one column on the matrix-vector kernel, small,
+/// medium and large tiles on the tiled one, sides that are no multiple of a tile, k of 1 and 0) in
+/// f32, f16 and bf16, with each operand contiguous or transposed, run natively.
+#[test]
+fn products_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let before = vulkan::fallback_count("matmul");
+    let shapes = [
+        (1, 64, 100),
+        (100, 64, 1),
+        (1, 1, 1),
+        (3, 4, 2),
+        (33, 17, 65),
+        (64, 64, 64),
+        (130, 96, 128),
+        (200, 300, 150),
+        (5, 1, 7),
+        (4, 0, 3),
+    ];
+    for (si, &(m, k, n)) in shapes.iter().enumerate() {
+        let a = pseudo_random(&[m, k], si as u64)?;
+        let b = pseudo_random(&[k, n], 100 + si as u64)?;
+        for dtype in [DType::F32, DType::F16, DType::BF16] {
+            let (a, b) = (a.to_dtype(dtype)?, b.to_dtype(dtype)?);
+            let what = format!("({m}, {k}) x ({k}, {n})");
+            product_agrees(&a, &b, &device, &what)?;
+            // Transposed operands, as a linear layer's weight is.
+            let at = a.t()?.contiguous()?.t()?;
+            let bt = b.t()?.contiguous()?.t()?;
+            product_agrees(&at, &b, &device, &format!("{what}, lhs transposed"))?;
+            product_agrees(&a, &bt, &device, &format!("{what}, rhs transposed"))?;
+            product_agrees(&at, &bt, &device, &format!("{what}, both transposed"))?;
+        }
+    }
+    assert_eq!(vulkan::fallback_count("matmul"), before);
+    Ok(())
+}
+
+/// Batched products: contiguous batches, broadcast ones (a stride of 0), batches as attention has
+/// them (a transposed key), batch dimensions that merge into two groups, and ones that do not
+/// (copied contiguous first).
+#[test]
+fn batched_products_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let before = vulkan::fallback_count("matmul");
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let a = pseudo_random(&[2, 3, 37, 24], 1)?.to_dtype(dtype)?;
+        let b = pseudo_random(&[2, 3, 24, 70], 2)?.to_dtype(dtype)?;
+        product_agrees(&a, &b, &device, "contiguous batches")?;
+        // A weight shared by every batch: broadcast_matmul's stride 0.
+        let w = pseudo_random(&[24, 70], 3)?.to_dtype(dtype)?;
+        let wb = w.broadcast_as((2, 3, 24, 70))?;
+        product_agrees(&a, &wb, &device, "a broadcast rhs")?;
+        // Attention: q (b, h, t, d) x k^T, then the weights x v.
+        let q = pseudo_random(&[2, 4, 9, 16], 4)?.to_dtype(dtype)?;
+        let kk = pseudo_random(&[2, 4, 9, 16], 5)?.to_dtype(dtype)?;
+        let v = pseudo_random(&[2, 4, 9, 16], 6)?.to_dtype(dtype)?;
+        product_agrees(&q, &kk.t()?, &device, "q x k^T")?;
+        product_agrees(&q.narrow(2, 8, 1)?, &kk.t()?, &device, "one query row")?;
+        let att = pseudo_random(&[2, 4, 9, 9], 7)?.to_dtype(dtype)?;
+        product_agrees(&att, &v, &device, "weights x v")?;
+        // Heads in the middle (b, t, h, d) transposed to (b, h, t, d): batch strides that do not
+        // merge, two groups.
+        let x = pseudo_random(&[2, 9, 4, 16], 8)?.to_dtype(dtype)?;
+        let xt = x.transpose(1, 2)?;
+        product_agrees(&xt, &kk.t()?, &device, "transposed heads")?;
+        // Three batch dimensions that do not merge: copied first.
+        let y = pseudo_random(&[2, 2, 3, 5, 6], 9)?.to_dtype(dtype)?;
+        let yp = y.permute((0, 2, 1, 3, 4))?;
+        let z = pseudo_random(&[2, 3, 2, 6, 4], 10)?.to_dtype(dtype)?;
+        product_agrees(&yp, &z, &device, "batch dimensions that do not merge")?;
+    }
+    assert_eq!(vulkan::fallback_count("matmul"), before);
     Ok(())
 }

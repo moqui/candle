@@ -30,6 +30,15 @@
 //!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
 //!   used, and its ops run on the CPU.
 //!
+//! # Products
+//!
+//! `matmul` in f32, f16 and bf16 runs on a tiled kernel ported from ggml-vulkan's `mul_mm`, with
+//! `VK_KHR_cooperative_matrix` for f16 and bf16 where the device has it (and, for bf16,
+//! `VK_KHR_shader_bfloat16`), or for one row or one column on a matrix-vector kernel; every form
+//! accumulates in f32 and reads its operands by their strides, transposed and broadcast ones
+//! included. What a device offers, its cooperative matrix shapes among it, is logged at `tracing`'s
+//! debug level when it opens.
+//!
 //! # Errors
 //!
 //! An op's commands run after it returns, when their batch is submitted. If a submission fails (or
@@ -78,6 +87,7 @@
 //! `VK_DRIVER_FILES=/usr/share/vulkan/icd.d/lvp_icd.json` restricts the loader to lavapipe.
 
 mod device;
+mod matmul;
 mod memory;
 
 use crate::backend::{BackendDevice, BackendStorage};
@@ -1184,6 +1194,9 @@ impl BackendStorage for VulkanStorage {
         lhs_l: &Layout,
         rhs_l: &Layout,
     ) -> Result<Self> {
+        if let Some(s) = self.matmul_native(rhs, bmnk, lhs_l, rhs_l)? {
+            return Ok(s);
+        }
         self.fallback2(rhs, "matmul", |a, b| a.matmul(b, bmnk, lhs_l, rhs_l))
     }
 

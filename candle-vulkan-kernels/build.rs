@@ -23,6 +23,10 @@ const NEEDS_FLOAT16: u32 = 64;
 const NEEDS_FLOAT64: u32 = 128;
 const NEEDS_SUBGROUP_BASIC: u32 = 256;
 const NEEDS_SUBGROUP_EXTENDED_TYPES: u32 = 512;
+const NEEDS_COOPMAT: u32 = 1024;
+const NEEDS_MEMORY_MODEL: u32 = 2048;
+const NEEDS_BF16: u32 = 4096;
+const NEEDS_BF16_COOPMAT: u32 = 8192;
 
 /// The typed kinds: (name, the shaders' K_ constant).
 const KINDS: &[(&str, &str)] = &[
@@ -168,6 +172,30 @@ fn variants() -> Vec<Variant> {
             );
         }
     }
+    // Products: the tiled one and the matrix-vector one in each float kind, and the cooperative matrix
+    // one in f16 and bf16.
+    for &(a, ak) in &KINDS[..3] {
+        // f16 operands are read as float16_t (NATIVE_F16), which needs only 16-bit storage.
+        for (name, source) in [("matmul", "matmul.comp"), ("gemv", "gemv.comp")] {
+            v.push(
+                Variant::new(format!("{name}_{a}"), source)
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define("NATIVE_F16")
+                    .need(kind_needs(a)),
+            );
+        }
+        if a != "f32" {
+            v.push(
+                Variant::new(format!("matmul_cm_{a}"), "matmul.comp")
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define("COOPMAT")
+                    .define("NATIVE_F16")
+                    .need(kind_needs(a)),
+            );
+        }
+    }
     for k in v.iter_mut() {
         if k.exts & EXT_8BIT != 0 {
             k.defines.push("NEED_8BIT".into());
@@ -301,6 +329,10 @@ fn needs_of(caps: &[u32]) -> Result<u32, String> {
             63 => NEEDS_SUBGROUP_ARITHMETIC, // GroupNonUniformArithmetic
             4433 => NEEDS_16BIT,             // StorageBuffer16BitAccess
             4448 => NEEDS_8BIT,              // StorageBuffer8BitAccess
+            5116 => NEEDS_BF16,              // BFloat16TypeKHR
+            5118 => NEEDS_BF16_COOPMAT,      // BFloat16CooperativeMatrixKHR
+            5345 => NEEDS_MEMORY_MODEL,      // VulkanMemoryModel
+            6022 => NEEDS_COOPMAT,           // CooperativeMatrixKHR
             other => return Err(format!("the SPIR-V capability {other} has no device check")),
         };
     }

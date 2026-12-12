@@ -7,7 +7,10 @@
 // The build script passes, per variant:
 // - NEED_8BIT, NEED_16BIT, NEED_INT64: the storage and arithmetic extensions the variant's types need;
 // - A_KIND, B_KIND, D_KIND: an operand's element type (K_* below), where the shader has typed operands;
-// - ELEM_BITS: the element size of shaders that only move bits (copies, fills, gathers).
+// - ELEM_BITS: the element size of shaders that only move bits (copies, fills, gathers);
+// - NATIVE_F16: f16 operands (A_KIND only) are read as float16_t and converted by the device, which is exact and
+//   needs only 16-bit storage, not shaderFloat16. Stores still convert in integer arithmetic, whose rounding is the
+//   same on every device.
 
 #extension GL_EXT_control_flow_attributes : enable
 #if defined(NEED_8BIT)
@@ -149,6 +152,11 @@ int64_t f32_to_i64_sat(float f) {
 #define A_CT float
 #define A_CLASS C_FLOAT
 #define A_LOAD(v) (v)
+#elif A_KIND == K_F16 && defined(NATIVE_F16)
+#define A_T float16_t
+#define A_CT float
+#define A_CLASS C_FLOAT
+#define A_LOAD(v) float(v)
 #elif A_KIND == K_F16
 #define A_T uint16_t
 #define A_CT float

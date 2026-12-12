@@ -1,0 +1,83 @@
+#version 450
+// Matrix-vector products over batches: d[z * R + r] = sum over k of mat[z][r][k] * vec[z][k], accumulated in f32, for
+// candle's products with one row (m = 1) or one column (n = 1), where a tiled product would waste most of its tile.
+// The shape of ggml-vulkan's mul_mat_vec.comp (llama.cpp, MIT; see LICENSE-ggml): with MODE 0, for a matrix contiguous
+// in K, a row is summed by 32 invocations striding K and reduced in shared memory, eight rows to a workgroup; with
+// MODE 1, for a matrix contiguous in its rows (a transposed one), each invocation sums one row, so that consecutive
+// invocations read consecutive elements. Elements are f32, f16 or bf16 (A_KIND, D_KIND), all of one kind.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint MODE = 0;
+
+#define ROW_LANES 32
+#define ROWS_PER_GROUP (WG_SIZE / ROW_LANES)
+
+layout(push_constant) uniform Params {
+    uint R;
+    uint K;
+    // The matrix's element (r, k) in batch (zo, zi) is at m_off + zo * m_bs_outer + zi * m_bs_inner + r * m_rs + k * m_ks,
+    // the vector's element k at v_off + zo * v_bs_outer + zi * v_bs_inner + k * v_ks.
+    uint m_off;
+    uint m_rs;
+    uint m_ks;
+    uint v_off;
+    uint v_ks;
+    uint batch_inner;
+    uint m_bs_outer;
+    uint m_bs_inner;
+    uint v_bs_outer;
+    uint v_bs_inner;
+    uint z_base;
+} p;
+
+layout(binding = 0) readonly buffer M { A_T mat[]; };
+layout(binding = 1) readonly buffer V { A_T vec[]; };
+layout(binding = 2) writeonly buffer D { D_T d[]; };
+
+shared float partial[WG_SIZE];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint z = gl_WorkGroupID.z + p.z_base;
+    const uint zo = z / p.batch_inner;
+    const uint zi = z - zo * p.batch_inner;
+    const uint m_base = p.m_off + zo * p.m_bs_outer + zi * p.m_bs_inner;
+    const uint v_base = p.v_off + zo * p.v_bs_outer + zi * p.v_bs_inner;
+
+    if (MODE == 0) {
+        const uint row = gl_WorkGroupID.x * ROWS_PER_GROUP + tid / ROW_LANES;
+        const uint lane = tid % ROW_LANES;
+        float acc = 0.0;
+        if (row < p.R) {
+            const uint rb = m_base + row * p.m_rs;
+            for (uint k = lane; k < p.K; k += ROW_LANES) {
+                acc = fma(A_LOAD(mat[rb + k * p.m_ks]), A_LOAD(vec[v_base + k * p.v_ks]), acc);
+            }
+        }
+        partial[tid] = acc;
+        barrier();
+        [[unroll]] for (uint s = ROW_LANES / 2; s > 0; s >>= 1) {
+            if (lane < s) {
+                partial[tid] += partial[tid + s];
+            }
+            barrier();
+        }
+        if (lane == 0 && row < p.R) {
+            d[z * p.R + row] = D_STORE(partial[tid]);
+        }
+    } else {
+        const uint row = gl_WorkGroupID.x * WG_SIZE + tid;
+        if (row >= p.R) {
+            return;
+        }
+        const uint rb = m_base + row * p.m_rs;
+        float acc = 0.0;
+        for (uint k = 0; k < p.K; k++) {
+            acc = fma(A_LOAD(mat[rb + k * p.m_ks]), A_LOAD(vec[v_base + k * p.v_ks]), acc);
+        }
+        d[z * p.R + row] = D_STORE(acc);
+    }
+}

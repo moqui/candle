@@ -24,6 +24,8 @@ const SETS_PER_POOL: u32 = 256;
 const MAX_BINDINGS: usize = 4;
 /// The push constant block every pipeline layout declares, in bytes (the least any device offers).
 pub(crate) const PUSH_BYTES: usize = 128;
+/// The most specialization constants a pipeline sets (ids 0 up).
+pub(crate) const MAX_SPEC: usize = 16;
 /// The size of the staging pieces large copies to and from the host go through.
 const STAGING_CHUNK: u64 = 16 << 20;
 /// The environment variable naming the pipeline cache file.
@@ -201,6 +203,20 @@ pub(crate) struct Caps {
     /// maxMemoryAllocationSize, and the name of the limit that sets it.
     pub(crate) max_buffer: u64,
     pub(crate) max_buffer_limit: &'static str,
+    /// The subgroup size the subgroup and cooperative matrix kernels run at: the required size
+    /// where the device lets it be set, else the device's subgroup size.
+    pub(crate) subgroup_size: u32,
+    /// The Vulkan memory model (`vulkanMemoryModel`), which cooperative matrix kernels declare.
+    pub(crate) memory_model: bool,
+    /// bf16 as a shader type (`VK_KHR_shader_bfloat16`'s `shaderBFloat16Type`).
+    pub(crate) bf16_type: bool,
+    /// The cooperative matrix shape (M, N, K) for f16 and for bf16 products accumulated in f32, at
+    /// subgroup scope, where the device has `VK_KHR_cooperative_matrix` (and, for bf16,
+    /// `shaderBFloat16CooperativeMatrix`).
+    pub(crate) coopmat_f16: Option<[u32; 3]>,
+    pub(crate) coopmat_bf16: Option<[u32; 3]>,
+    /// The largest shared memory a workgroup may use, in bytes.
+    pub(crate) max_shared: u32,
 }
 
 impl Caps {
@@ -222,6 +238,13 @@ impl Caps {
                 k::NEEDS_SUBGROUP_EXTENDED_TYPES,
                 self.subgroup_extended_types,
             ),
+            (
+                k::NEEDS_COOPMAT,
+                self.coopmat_f16.is_some() || self.coopmat_bf16.is_some(),
+            ),
+            (k::NEEDS_MEMORY_MODEL, self.memory_model),
+            (k::NEEDS_BF16, self.bf16_type),
+            (k::NEEDS_BF16_COOPMAT, self.coopmat_bf16.is_some()),
         ];
         let mut rest = needs;
         for (bit, ok) in have {
@@ -254,10 +277,48 @@ struct Exec {
     in_flight: VecDeque<Batch>,
 }
 
+/// A pipeline's specialization constants, as the key it is cached under.
+type SpecKey = ([u32; MAX_SPEC], usize);
+
+/// `VkPhysicalDeviceShaderBfloat16FeaturesKHR` (`VK_KHR_shader_bfloat16`), newer than ash's
+/// headers.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Bf16Features {
+    s_type: vk::StructureType,
+    p_next: *mut std::ffi::c_void,
+    shader_bfloat16_type: vk::Bool32,
+    shader_bfloat16_dot_product: vk::Bool32,
+    shader_bfloat16_cooperative_matrix: vk::Bool32,
+}
+
+/// `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_BFLOAT16_FEATURES_KHR`.
+const BF16_FEATURES_STYPE: vk::StructureType = vk::StructureType::from_raw(1000141000);
+/// `VK_COMPONENT_TYPE_BFLOAT16_KHR`.
+const COMPONENT_BF16: vk::ComponentTypeKHR = vk::ComponentTypeKHR::from_raw(1000141000);
+const BF16_EXTENSION: &std::ffi::CStr = c"VK_KHR_shader_bfloat16";
+
+impl Bf16Features {
+    fn new() -> Self {
+        Self {
+            s_type: BF16_FEATURES_STYPE,
+            p_next: std::ptr::null_mut(),
+            shader_bfloat16_type: vk::FALSE,
+            shader_bfloat16_dot_product: vk::FALSE,
+            shader_bfloat16_cooperative_matrix: vk::FALSE,
+        }
+    }
+}
+
+// SAFETY: the struct is laid out as Vulkan's VkPhysicalDeviceShaderBfloat16FeaturesKHR, which
+// extends VkPhysicalDeviceFeatures2 (and so VkDeviceCreateInfo, through it), starting with its
+// sType and pNext as every chained structure does.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Bf16Features {}
+
 struct Pipelines {
     cache: vk::PipelineCache,
     modules: HashMap<&'static str, vk::ShaderModule>,
-    pipelines: HashMap<(&'static str, u32), vk::Pipeline>,
+    pipelines: HashMap<(&'static str, SpecKey), vk::Pipeline>,
     /// Pipelines were created since the cache was last saved.
     dirty: bool,
     last_save: Option<std::time::Instant>,
@@ -318,7 +379,7 @@ pub(crate) fn device(ordinal: usize) -> Result<Arc<DeviceInner>> {
             inst.devices.len()
         )));
     };
-    let d = Arc::new(DeviceInner::new(&inst.instance, *pd, info.clone())?);
+    let d = Arc::new(DeviceInner::new(inst, *pd, info.clone())?);
     devices.insert(ordinal, d.clone());
     Ok(d)
 }
@@ -331,11 +392,7 @@ pub(crate) fn private_device(ordinal: usize) -> Result<Arc<DeviceInner>> {
         .devices
         .get(ordinal)
         .ok_or_else(|| Error::Vulkan(format!("no Vulkan device {ordinal}")))?;
-    Ok(Arc::new(DeviceInner::new(
-        &inst.instance,
-        *pd,
-        info.clone(),
-    )?))
+    Ok(Arc::new(DeviceInner::new(inst, *pd, info.clone())?))
 }
 
 /// The first memory type the buffer accepts that has the first set of `wanted` flags any type has
@@ -360,12 +417,21 @@ fn pick_memory_type(
 }
 
 impl DeviceInner {
-    fn new(
-        instance: &ash::Instance,
-        pd: vk::PhysicalDevice,
-        info: VulkanDeviceInfo,
-    ) -> Result<Self> {
+    fn new(inst: &Instance, pd: vk::PhysicalDevice, info: VulkanDeviceInfo) -> Result<Self> {
+        let instance = &inst.instance;
         let api13 = info.api_version >= (1, 3, 0);
+        // SAFETY: pd belongs to this instance.
+        let extensions = unsafe { instance.enumerate_device_extension_properties(pd) }
+            .map_err(|e| vk_error("listing the device's extensions", e))?;
+        let has_extension = |name: &std::ffi::CStr| {
+            extensions
+                .iter()
+                .any(|e| e.extension_name_as_c_str().is_ok_and(|n| n == name))
+        };
+        let has_coopmat = has_extension(ash::khr::cooperative_matrix::NAME);
+        let has_bf16 = has_extension(BF16_EXTENSION);
+        let mut fcm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default();
+        let mut fbf = Bf16Features::new();
         // What the device has.
         let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
@@ -376,6 +442,12 @@ impl DeviceInner {
                 .push_next(&mut f12);
             if api13 {
                 f2 = f2.push_next(&mut f13);
+            }
+            if has_coopmat {
+                f2 = f2.push_next(&mut fcm);
+            }
+            if has_bf16 {
+                f2 = f2.push_next(&mut fbf);
             }
             // SAFETY: pd is a Vulkan 1.2 device of this instance; the chain outlives the call.
             unsafe { instance.get_physical_device_features2(pd, &mut f2) };
@@ -402,6 +474,55 @@ impl DeviceInner {
                 .required_subgroup_size_stages
                 .contains(vk::ShaderStageFlags::COMPUTE);
         let full_subgroups = api13 && f13.compute_full_subgroups == vk::TRUE;
+        let required_subgroup_size =
+            (size_control && p13.max_subgroup_size <= 128).then_some(p13.max_subgroup_size);
+        let memory_model = f12.vulkan_memory_model == vk::TRUE;
+        let bf16_type = has_bf16 && fbf.shader_bfloat16_type == vk::TRUE;
+        // The cooperative matrix shapes, for kernels that run whole subgroups of a known size.
+        let (coopmat_f16, coopmat_bf16) = if has_coopmat
+            && fcm.cooperative_matrix == vk::TRUE
+            && memory_model
+            && f12.shader_float16 == vk::TRUE
+            && compute_subgroups
+            && (full_subgroups || required_subgroup_size.is_none())
+        {
+            let loader = ash::khr::cooperative_matrix::Instance::new(&inst._entry, instance);
+            // SAFETY: the extension is present on pd, a device of this instance.
+            let shapes = unsafe { loader.get_physical_device_cooperative_matrix_properties(pd) }
+                .unwrap_or_default();
+            let pick = |ty: vk::ComponentTypeKHR| -> Option<[u32; 3]> {
+                let mut best: Option<[u32; 3]> = None;
+                for s in &shapes {
+                    if s.a_type != ty
+                        || s.b_type != ty
+                        || s.c_type != vk::ComponentTypeKHR::FLOAT32
+                        || s.result_type != vk::ComponentTypeKHR::FLOAT32
+                        || s.scope != vk::ScopeKHR::SUBGROUP
+                        || s.saturating_accumulation == vk::TRUE
+                    {
+                        continue;
+                    }
+                    let shape = [s.m_size, s.n_size, s.k_size];
+                    // Square tiles of 8 or 16 with a k of 8 or 16, 16x16x16 first.
+                    let fits = shape[0] == shape[1]
+                        && matches!(shape[0], 8 | 16)
+                        && matches!(shape[2], 8 | 16);
+                    let rank = |s: [u32; 3]| s[0] * s[2];
+                    if fits && best.is_none_or(|b| rank(shape) > rank(b)) {
+                        best = Some(shape);
+                    }
+                }
+                best
+            };
+            let bf16 = if bf16_type && fbf.shader_bfloat16_cooperative_matrix == vk::TRUE {
+                pick(COMPONENT_BF16)
+            } else {
+                None
+            };
+            (pick(vk::ComponentTypeKHR::FLOAT16), bf16)
+        } else {
+            (None, None)
+        };
         // The largest buffer: maxBufferSize is a Vulkan 1.3 limit; every tensor is bound whole as a
         // storage buffer and is one allocation (or a piece of one).
         let max_buffer_size = if api13 { p13.max_buffer_size } else { u64::MAX };
@@ -435,13 +556,19 @@ impl DeviceInner {
             subgroup_extended_types: f12.shader_subgroup_extended_types == vk::TRUE,
             // The largest size fills the most of a workgroup of 256 with whole subgroups (wave64 on
             // AMD).
-            required_subgroup_size: (size_control && p13.max_subgroup_size <= 128)
-                .then_some(p13.max_subgroup_size),
+            required_subgroup_size,
             full_subgroups,
             max_groups_x: limits.max_compute_work_group_count[0].min(65535),
             max_buffer,
             max_buffer_limit,
+            subgroup_size: required_subgroup_size.unwrap_or(p11.subgroup_size),
+            memory_model,
+            bf16_type,
+            coopmat_f16,
+            coopmat_bf16,
+            max_shared: limits.max_compute_shared_memory_size,
         };
+        tracing::debug!("vulkan: {}: {caps:?}", info.name);
 
         // SAFETY: pd belongs to this instance.
         let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
@@ -458,7 +585,8 @@ impl DeviceInner {
             .storage_buffer8_bit_access(caps.storage8)
             .shader_int8(caps.int8)
             .shader_float16(caps.float16)
-            .shader_subgroup_extended_types(caps.subgroup_extended_types);
+            .shader_subgroup_extended_types(caps.subgroup_extended_types)
+            .vulkan_memory_model(caps.memory_model);
         let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
             .subgroup_size_control(size_control)
             .compute_full_subgroups(full_subgroups);
@@ -473,15 +601,30 @@ impl DeviceInner {
         if api13 {
             e2 = e2.push_next(&mut e13);
         }
+        let mut ecm = vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default()
+            .cooperative_matrix(caps.coopmat_f16.is_some() || caps.coopmat_bf16.is_some());
+        let mut ebf = Bf16Features::new();
+        ebf.shader_bfloat16_type = caps.bf16_type.into();
+        ebf.shader_bfloat16_cooperative_matrix = caps.coopmat_bf16.is_some().into();
+        let mut enabled_extensions = Vec::new();
+        if ecm.cooperative_matrix == vk::TRUE {
+            enabled_extensions.push(ash::khr::cooperative_matrix::NAME.as_ptr());
+            e2 = e2.push_next(&mut ecm);
+        }
+        if caps.bf16_type {
+            enabled_extensions.push(BF16_EXTENSION.as_ptr());
+            e2 = e2.push_next(&mut ebf);
+        }
         let priorities = [1.0f32];
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
         let create = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
+            .enabled_extension_names(&enabled_extensions)
             .push_next(&mut e2);
-        // SAFETY: every feature turned on was reported by the device; the create info outlives the
-        // call.
+        // SAFETY: every feature turned on was reported by the device, and every extension named is
+        // one it lists; the create info and the structures it points to outlive the call.
         let device = unsafe { instance.create_device(pd, &create, None) }
             .map_err(|e| vk_error("creating the Vulkan device", e))?;
         // SAFETY: the family and index were requested above.
@@ -876,10 +1019,23 @@ impl DeviceInner {
         push: &[u32],
         groups: [u32; 2],
     ) -> Result<()> {
+        self.dispatch_with(kernel, &[spec], buffers, push, [groups[0], groups[1], 1])
+    }
+
+    /// Records a dispatch of `kernel` with the specialization constants `specs` (ids 0 up) over
+    /// `groups` workgroups in three dimensions, binding `buffers` in order and pushing `push`.
+    pub(crate) fn dispatch_with(
+        &self,
+        kernel: &'static candle_vulkan_kernels::Kernel,
+        specs: &[u32],
+        buffers: &[&Buffer],
+        push: &[u32],
+        groups: [u32; 3],
+    ) -> Result<()> {
         debug_assert!(push.len() * 4 <= PUSH_BYTES);
         self.check_lost()?;
         let n = buffers.len();
-        let pipeline = self.pipeline(kernel, spec, n)?;
+        let pipeline = self.pipeline(kernel, specs, n)?;
         let mut exec = lock(&self.exec);
         self.begin(&mut exec)?;
         let set = self.descriptor_set(&mut exec, n)?;
@@ -933,7 +1089,8 @@ impl DeviceInner {
                 0,
                 &bytes[..push.len().max(1) * 4],
             );
-            self.device.cmd_dispatch(cmd, groups[0], groups[1], 1);
+            self.device
+                .cmd_dispatch(cmd, groups[0], groups[1], groups[2]);
         }
         self.recorded(&mut exec)
     }
@@ -1273,11 +1430,18 @@ impl DeviceInner {
     fn pipeline(
         &self,
         kernel: &'static candle_vulkan_kernels::Kernel,
-        spec: u32,
+        specs: &[u32],
         bindings: usize,
     ) -> Result<vk::Pipeline> {
+        assert!(
+            specs.len() <= MAX_SPEC,
+            "{} specialization constants",
+            specs.len()
+        );
+        let mut key: SpecKey = ([0; MAX_SPEC], specs.len());
+        key.0[..specs.len()].copy_from_slice(specs);
         let mut pipes = lock(&self.pipes);
-        if let Some(p) = pipes.pipelines.get(&(kernel.name, spec)) {
+        if let Some(p) = pipes.pipelines.get(&(kernel.name, key)) {
             return Ok(*p);
         }
         let module = match pipes.modules.get(kernel.name) {
@@ -1308,16 +1472,23 @@ impl DeviceInner {
                 m
             }
         };
-        let entries = [vk::SpecializationMapEntry {
-            constant_id: 0,
-            offset: 0,
-            size: 4,
-        }];
-        let spec_data = spec.to_ne_bytes();
+        let entries: Vec<vk::SpecializationMapEntry> = (0..specs.len() as u32)
+            .map(|i| vk::SpecializationMapEntry {
+                constant_id: i,
+                offset: i * 4,
+                size: 4,
+            })
+            .collect();
+        let spec_data: Vec<u8> = specs.iter().flat_map(|v| v.to_ne_bytes()).collect();
         let spec_info = vk::SpecializationInfo::default()
             .map_entries(&entries)
             .data(&spec_data);
-        let subgroups = kernel.needs & candle_vulkan_kernels::NEEDS_SUBGROUP_ARITHMETIC != 0;
+        // Kernels that reduce over subgroups or share cooperative matrices across one run whole
+        // subgroups of the size the host planned for (Caps::subgroup_size).
+        let subgroups = kernel.needs
+            & (candle_vulkan_kernels::NEEDS_SUBGROUP_ARITHMETIC
+                | candle_vulkan_kernels::NEEDS_COOPMAT)
+            != 0;
         let mut flags = vk::PipelineShaderStageCreateFlags::empty();
         if subgroups && self.caps.full_subgroups {
             flags |= vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS;
@@ -1343,7 +1514,7 @@ impl DeviceInner {
                 .create_compute_pipelines(pipes.cache, &[info], None)
         }
         .map_err(|(_, e)| vk_error(&format!("creating the {} pipeline", kernel.name), e))?[0];
-        pipes.pipelines.insert((kernel.name, spec), pipeline);
+        pipes.pipelines.insert((kernel.name, key), pipeline);
         pipes.dirty = true;
         Ok(pipeline)
     }

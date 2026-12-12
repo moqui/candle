@@ -1,0 +1,233 @@
+#version 450
+// Batched matrix products, D = A x B^T for each batch, accumulated in f32.
+//
+// Ported from ggml-vulkan's mul_mm.comp (llama.cpp, MIT; see LICENSE-ggml): its tiling and its specialization constants,
+// whose values (ggml's per-vendor "warptiles") the host picks. A workgroup of BLOCK_SIZE invocations computes a BM x BN
+// tile of D, stepping through K by BK with both tiles in shared memory. Its warps (groups of WARP invocations) each
+// compute WM x WN of the tile: without COOPMAT each invocation computes WMITER x WNITER blocks of TM x TN values from
+// registers; with COOPMAT defined each warp is a subgroup, which computes cooperative matrices of TM x TN x TK
+// (VK_KHR_cooperative_matrix) from f16 or bf16 tiles. Where ggml reads its operands contiguous in K, this reads each by
+// its two strides (and two batch strides), so that candle's transposed and broadcast operands need no copy: a tile is
+// loaded with consecutive invocations along K, or along the rows where the operand is contiguous in its rows. ggml's
+// split-K, stream-K, quantized and mul_mat_id paths are left out.
+//
+// In ggml's terms: A has M rows of K values (candle's rhs, transposed), B has N rows of K (candle's lhs), and D is N
+// rows of M (candle's output, m x n and row-major), all of one kind (A_KIND, D_KIND), f32, f16 or bf16.
+
+#include "common.glsl"
+#if defined(COOPMAT)
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_shader_subgroup_basic : require
+#if A_KIND == K_F16
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#define SH_T float16_t
+#else
+#extension GL_EXT_bfloat16 : require
+#define SH_T bfloat16_t
+#endif
+#else
+#define SH_T float
+#endif
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 128;
+layout(constant_id = 1) const uint BM = 64;
+layout(constant_id = 2) const uint BN = 64;
+layout(constant_id = 3) const uint BK = 16;
+layout(constant_id = 4) const uint WM = 32;
+layout(constant_id = 5) const uint WN = 32;
+layout(constant_id = 6) const uint WMITER = 2;
+layout(constant_id = 7) const uint TM = 4;
+layout(constant_id = 8) const uint TN = 2;
+layout(constant_id = 9) const uint TK = 1; // cooperative matrices only
+layout(constant_id = 10) const uint WARP = 32;
+// How each tile is loaded: 0 with consecutive invocations along K, 1 along the rows (an operand contiguous in its rows).
+layout(constant_id = 11) const uint A_ROWS_FAST = 0;
+layout(constant_id = 12) const uint B_ROWS_FAST = 0;
+
+layout(push_constant) uniform Params {
+    uint M;
+    uint N;
+    uint K;
+    // Element (row, k) of an operand in batch (zo, zi) is at off + zo * bs_outer + zi * bs_inner + row * rs + k * ks.
+    uint a_off;
+    uint a_rs;
+    uint a_ks;
+    uint b_off;
+    uint b_rs;
+    uint b_ks;
+    uint batch_inner; // batch z is (z / batch_inner, z % batch_inner)
+    uint a_bs_outer;
+    uint a_bs_inner;
+    uint b_bs_outer;
+    uint b_bs_inner;
+    uint z_base; // the batch of workgroup z 0 (the host splits more batches than one dispatch takes)
+} p;
+
+layout(binding = 0) readonly buffer A { A_T a[]; };
+layout(binding = 1) readonly buffer B { A_T b[]; };
+layout(binding = 2) writeonly buffer D { D_T d[]; };
+
+#if defined(COOPMAT)
+// Rows padded so that cooperative loads of consecutive rows do not meet the same banks (as ggml's SHMEM_STRIDE_PAD).
+const uint SH_STRIDE = BK + 8;
+#else
+const uint SH_STRIDE = BK + 1;
+#endif
+
+shared SH_T buf_a[BM * SH_STRIDE];
+shared SH_T buf_b[BN * SH_STRIDE];
+
+#if defined(COOPMAT)
+shared float stage[TM * TN * (BLOCK_SIZE / WARP)];
+#endif
+
+void load_tiles(uint ir, uint ic, uint block, uint a_base, uint b_base) {
+    const uint tid = gl_LocalInvocationID.x;
+    [[unroll]] for (uint i = 0; i < BM * BK / BLOCK_SIZE; i++) {
+        const uint e = i * BLOCK_SIZE + tid;
+        const uint r = A_ROWS_FAST != 0 ? e % BM : e / BK;
+        const uint kk = A_ROWS_FAST != 0 ? e / BM : e % BK;
+        const uint row = ir * BM + r;
+        const uint k = block + kk;
+        float v = 0.0;
+        if (row < p.M && k < p.K) {
+            v = A_LOAD(a[a_base + row * p.a_rs + k * p.a_ks]);
+        }
+        buf_a[r * SH_STRIDE + kk] = SH_T(v);
+    }
+    [[unroll]] for (uint i = 0; i < BN * BK / BLOCK_SIZE; i++) {
+        const uint e = i * BLOCK_SIZE + tid;
+        const uint r = B_ROWS_FAST != 0 ? e % BN : e / BK;
+        const uint kk = B_ROWS_FAST != 0 ? e / BN : e % BK;
+        const uint row = ic * BN + r;
+        const uint k = block + kk;
+        float v = 0.0;
+        if (row < p.N && k < p.K) {
+            v = A_LOAD(b[b_base + row * p.b_rs + k * p.b_ks]);
+        }
+        buf_b[r * SH_STRIDE + kk] = SH_T(v);
+    }
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint ir = gl_WorkGroupID.x; // the tile's place along M
+    const uint ic = gl_WorkGroupID.y; // and along N
+    const uint z = gl_WorkGroupID.z + p.z_base;
+    const uint zo = z / p.batch_inner;
+    const uint zi = z - zo * p.batch_inner;
+    const uint a_base = p.a_off + zo * p.a_bs_outer + zi * p.a_bs_inner;
+    const uint b_base = p.b_off + zo * p.b_bs_outer + zi * p.b_bs_inner;
+    const uint d_base = z * p.M * p.N;
+
+#if defined(COOPMAT)
+    const uint warp_i = gl_SubgroupID;
+    const uint tiw = gl_SubgroupInvocationID;
+#else
+    const uint warp_i = tid / WARP;
+    const uint tiw = tid % WARP;
+#endif
+    const uint warp_r = warp_i % (BM / WM);
+    const uint warp_c = warp_i / (BM / WM);
+
+#if defined(COOPMAT)
+    const uint cms_per_row = WM / TM;
+    const uint cms_per_col = WN / TN;
+    coopmat<SH_T, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> cache_a;
+    coopmat<SH_T, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> cache_b;
+    coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> sums[cms_per_row * cms_per_col];
+    [[unroll]] for (uint i = 0; i < cms_per_row * cms_per_col; i++) {
+        sums[i] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+    }
+
+    for (uint block = 0; block < p.K; block += BK) {
+        load_tiles(ir, ic, block, a_base, b_base);
+        barrier();
+        [[unroll]] for (uint i = 0; i < BK; i += TK) {
+            [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+                coopMatLoad(cache_a, buf_a, (warp_r * WM + cm_row * TM) * SH_STRIDE + i, SH_STRIDE,
+                            gl_CooperativeMatrixLayoutRowMajor);
+                [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+                    coopMatLoad(cache_b, buf_b, (warp_c * WN + cm_col * TN) * SH_STRIDE + i, SH_STRIDE,
+                                gl_CooperativeMatrixLayoutColumnMajor);
+                    sums[cm_col * cms_per_row + cm_row] =
+                        coopMatMulAdd(cache_a, cache_b, sums[cm_col * cms_per_row + cm_row]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    // Each result goes through the warp's piece of shared memory, column-major (M fastest), so that its
+    // elements are written to D in bounds, converted, and with consecutive invocations along M.
+    [[unroll]] for (uint cm_row = 0; cm_row < cms_per_row; cm_row++) {
+        [[unroll]] for (uint cm_col = 0; cm_col < cms_per_col; cm_col++) {
+            coopMatStore(sums[cm_col * cms_per_row + cm_row], stage, warp_i * TM * TN, TM,
+                         gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            for (uint e = tiw; e < TM * TN; e += WARP) {
+                const uint m = ir * BM + warp_r * WM + cm_row * TM + e % TM;
+                const uint n = ic * BN + warp_c * WN + cm_col * TN + e / TM;
+                if (m < p.M && n < p.N) {
+                    d[d_base + n * p.M + m] = D_STORE(stage[warp_i * TM * TN + e]);
+                }
+            }
+            subgroupBarrier();
+        }
+    }
+#else
+    const uint WNITER = (WM * WN) / (WARP * TM * TN * WMITER);
+    const uint WSUBM = WM / WMITER;
+    const uint WSUBN = WN / WNITER;
+    const uint tiwr = tiw % (WSUBM / TM);
+    const uint tiwc = tiw / (WSUBM / TM);
+
+    float sums[WMITER * TM * WNITER * TN];
+    float cache_a[WMITER * TM];
+    [[unroll]] for (uint i = 0; i < WMITER * TM * WNITER * TN; i++) {
+        sums[i] = 0.0;
+    }
+
+    for (uint block = 0; block < p.K; block += BK) {
+        load_tiles(ir, ic, block, a_base, b_base);
+        barrier();
+        [[unroll]] for (uint kk = 0; kk < BK; kk++) {
+            [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                [[unroll]] for (uint j = 0; j < TM; j++) {
+                    cache_a[wsir * TM + j] = buf_a[(warp_r * WM + wsir * WSUBM + tiwr * TM + j) * SH_STRIDE + kk];
+                }
+            }
+            [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+                [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                    const float bv = buf_b[(warp_c * WN + wsic * WSUBN + tiwc * TN + cc) * SH_STRIDE + kk];
+                    [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+                        [[unroll]] for (uint j = 0; j < TM; j++) {
+                            const uint s = (wsic * TN + cc) * WMITER * TM + wsir * TM + j;
+                            sums[s] = fma(cache_a[wsir * TM + j], bv, sums[s]);
+                        }
+                    }
+                }
+            }
+        }
+        barrier();
+    }
+
+    [[unroll]] for (uint wsic = 0; wsic < WNITER; wsic++) {
+        [[unroll]] for (uint wsir = 0; wsir < WMITER; wsir++) {
+            [[unroll]] for (uint cc = 0; cc < TN; cc++) {
+                const uint n = ic * BN + warp_c * WN + wsic * WSUBN + tiwc * TN + cc;
+                [[unroll]] for (uint j = 0; j < TM; j++) {
+                    const uint m = ir * BM + warp_r * WM + wsir * WSUBM + tiwr * TM + j;
+                    if (m < p.M && n < p.N) {
+                        d[d_base + n * p.M + m] = D_STORE(sums[(wsic * TN + cc) * WMITER * TM + wsir * TM + j]);
+                    }
+                }
+            }
+        }
+    }
+#endif
+}
