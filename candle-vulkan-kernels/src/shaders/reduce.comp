@@ -4,7 +4,9 @@
 // reduced dimensions from its own base. In mode 0 a workgroup reduces one output element (a tree in shared memory,
 // as ggml-vulkan's sum_rows.comp, llama.cpp, MIT, see LICENSE-ggml; with SUBGROUP defined, subgroup operations
 // first); in mode 1, for short reductions, an invocation reduces one output element alone. Ties in argmin and
-// argmax go to the lowest index, as on the CPU.
+// argmax go to the lowest index, as on the CPU. NaN is skipped by min, max, argmin and argmax, as the
+// CUDA backend does, where the CPU's result depends on where the NaN is: a reduction of NaN alone
+// gives the identity (+inf for min, -inf for max, index 0). Sums propagate NaN, as everywhere.
 
 #include "common.glsl"
 #if defined(SUBGROUP)

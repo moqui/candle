@@ -17,6 +17,7 @@ layout(push_constant) uniform Params {
     uint src_off;
     uint ids_off;
     uint ids_stride; // index_select: the ids' stride (they are one-dimensional)
+    uint zero;       // always 0, read at run time (see zero())
 } p;
 
 layout(binding = 0) readonly buffer A { E_T a[]; };
@@ -29,13 +30,14 @@ layout(binding = 1) readonly buffer I { uvec2 ids[]; };
 #endif
 layout(binding = 2) writeonly buffer D { E_T d[]; };
 
-E_T zero() {
+// A zero element, as a macro: a function returning an 8- or 16-bit value, or a constant of those
+// types, would need the Int8 or Int16 capability, where a conversion from 32 bits of a push constant
+// needs only the storage capability.
 #if ELEM_BITS == 64
-    return uvec2(0u, 0u);
+#define ZERO uvec2(0u, 0u)
 #else
-    return E_T(0u);
+#define ZERO E_T(p.zero)
 #endif
-}
 
 // The id at position k, or 0xffffffff where the CPU gives zero (the maximum) or an error (out of range).
 uint read_id(uint k) {
@@ -65,7 +67,7 @@ void main() {
     uint id = read_id(p.ids_off + k * p.ids_stride);
 #endif
     if (id >= p.src_dim) {
-        d[i] = zero();
+        d[i] = ZERO;
         return;
     }
     d[i] = a[p.src_off + (left * p.src_dim + id) * p.src_right + r];

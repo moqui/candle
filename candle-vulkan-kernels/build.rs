@@ -6,22 +6,22 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// The GLSL extensions a variant's types call for (they set NEED_8BIT, NEED_16BIT and NEED_INT64).
+// What a variant needs of the device is read from its compiled module instead (`capabilities`).
+const EXT_8BIT: u32 = 1;
+const EXT_16BIT: u32 = 2;
+const EXT_INT64: u32 = 4;
+
+// The `needs` bits of lib.rs.
 const NEEDS_8BIT: u32 = 1;
 const NEEDS_16BIT: u32 = 2;
 const NEEDS_INT64: u32 = 4;
 const NEEDS_SUBGROUP_ARITHMETIC: u32 = 8;
-
-const SOURCES: &[&str] = &[
-    "common.glsl",
-    "copy.comp",
-    "copy2d.comp",
-    "fill.comp",
-    "unary.comp",
-    "binary.comp",
-    "where.comp",
-    "index.comp",
-    "reduce.comp",
-];
+const NEEDS_INT8: u32 = 16;
+const NEEDS_INT16: u32 = 32;
+const NEEDS_FLOAT16: u32 = 64;
+const NEEDS_FLOAT64: u32 = 128;
+const NEEDS_SUBGROUP_BASIC: u32 = 256;
 
 /// The typed kinds: (name, the shaders' K_ constant).
 const KINDS: &[(&str, &str)] = &[
@@ -39,7 +39,7 @@ struct Variant {
     name: String,
     source: &'static str,
     defines: Vec<String>,
-    needs: u32,
+    exts: u32,
 }
 
 impl Variant {
@@ -48,7 +48,7 @@ impl Variant {
             name,
             source,
             defines: Vec::new(),
-            needs: 0,
+            exts: 0,
         }
     }
 
@@ -57,25 +57,25 @@ impl Variant {
         self
     }
 
-    fn need(mut self, needs: u32) -> Self {
-        self.needs |= needs;
+    fn need(mut self, exts: u32) -> Self {
+        self.exts |= exts;
         self
     }
 }
 
 fn kind_needs(kind: &str) -> u32 {
     match kind {
-        "u8" => NEEDS_8BIT,
-        "f16" | "bf16" => NEEDS_16BIT,
-        "i64" => NEEDS_INT64,
+        "u8" => EXT_8BIT,
+        "f16" | "bf16" => EXT_16BIT,
+        "i64" => EXT_INT64,
         _ => 0,
     }
 }
 
 fn bits_needs(bits: u32) -> u32 {
     match bits {
-        8 => NEEDS_8BIT,
-        16 => NEEDS_16BIT,
+        8 => EXT_8BIT,
+        16 => EXT_16BIT,
         _ => 0,
     }
 }
@@ -143,7 +143,7 @@ fn variants() -> Vec<Variant> {
                 .define(format!("A_KIND={ak}"))
                 .define("D_KIND=K_U8")
                 .define("CMP")
-                .need(kind_needs(a) | NEEDS_8BIT),
+                .need(kind_needs(a) | EXT_8BIT),
         );
         v.push(
             Variant::new(format!("reduce_{a}"), "reduce.comp")
@@ -163,18 +163,18 @@ fn variants() -> Vec<Variant> {
                 Variant::new(format!("reduce_sg_{a}"), "reduce.comp")
                     .define(format!("A_KIND={ak}"))
                     .define("SUBGROUP")
-                    .need(kind_needs(a) | NEEDS_SUBGROUP_ARITHMETIC),
+                    .need(kind_needs(a)),
             );
         }
     }
     for k in v.iter_mut() {
-        if k.needs & NEEDS_8BIT != 0 {
+        if k.exts & EXT_8BIT != 0 {
             k.defines.push("NEED_8BIT".into());
         }
-        if k.needs & NEEDS_16BIT != 0 {
+        if k.exts & EXT_16BIT != 0 {
             k.defines.push("NEED_16BIT".into());
         }
-        if k.needs & NEEDS_INT64 != 0 {
+        if k.exts & EXT_INT64 != 0 {
             k.defines.push("NEED_INT64".into());
         }
     }
@@ -241,14 +241,66 @@ fn compile(glslc: &Path, src_dir: &Path, out_dir: &Path, k: &Variant) -> Result<
     Ok(out)
 }
 
+/// The capabilities a SPIR-V module declares (its `OpCapability` instructions).
+fn capabilities(spirv: &[u8]) -> Result<Vec<u32>, String> {
+    if spirv.len() < 20 || !spirv.len().is_multiple_of(4) {
+        return Err("not a SPIR-V module".into());
+    }
+    let words: Vec<u32> = spirv
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|c| u32::from_le_bytes(*c))
+        .collect();
+    if words[0] != 0x0723_0203 {
+        return Err("not a little-endian SPIR-V module".into());
+    }
+    let mut caps = Vec::new();
+    let mut i = 5;
+    while i < words.len() {
+        let count = (words[i] >> 16) as usize;
+        let opcode = words[i] & 0xffff;
+        if count == 0 {
+            return Err(format!("a zero-length instruction at word {i}"));
+        }
+        // OpCapability: one operand, the capability.
+        if opcode == 17 && i + 1 < words.len() {
+            caps.push(words[i + 1]);
+        }
+        i += count;
+    }
+    Ok(caps)
+}
+
+/// The `needs` bits for a module's capabilities. A capability not listed here stops the build, so
+/// that a shader cannot come to need a device feature the backend does not check for.
+fn needs_of(caps: &[u32]) -> Result<u32, String> {
+    let mut needs = 0;
+    for &cap in caps {
+        needs |= match cap {
+            1 => 0,                          // Shader
+            9 => NEEDS_FLOAT16,              // Float16
+            10 => NEEDS_FLOAT64,             // Float64
+            11 => NEEDS_INT64,               // Int64
+            22 => NEEDS_INT16,               // Int16
+            39 => NEEDS_INT8,                // Int8
+            61 => NEEDS_SUBGROUP_BASIC,      // GroupNonUniform
+            63 => NEEDS_SUBGROUP_ARITHMETIC, // GroupNonUniformArithmetic
+            4433 => NEEDS_16BIT,             // StorageBuffer16BitAccess
+            4448 => NEEDS_8BIT,              // StorageBuffer8BitAccess
+            other => return Err(format!("the SPIR-V capability {other} has no device check")),
+        };
+    }
+    Ok(needs)
+}
+
 fn main() {
     println!("cargo::rerun-if-changed=build.rs");
     println!("cargo::rerun-if-env-changed=GLSLC");
     let manifest = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let src_dir = manifest.join("src").join("shaders");
-    for s in SOURCES {
-        println!("cargo::rerun-if-changed={}", src_dir.join(s).display());
-    }
+    // The whole directory: cargo reruns this when any file in it is added, removed or changed.
+    println!("cargo::rerun-if-changed={}", src_dir.display());
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let spv_dir = out_dir.join("spv");
     std::fs::create_dir_all(&spv_dir).unwrap();
@@ -303,11 +355,19 @@ fn main() {
 
     let mut table = String::from("pub(crate) static KERNELS: &[crate::Kernel] = &[\n");
     for (k, path) in variants.iter().zip(&paths) {
+        let spirv = std::fs::read(path).unwrap();
+        let needs = match capabilities(&spirv).and_then(|caps| needs_of(&caps)) {
+            Ok(n) => n,
+            Err(e) => {
+                println!("cargo::error=candle-vulkan-kernels: {}: {e}", k.name);
+                std::process::exit(1);
+            }
+        };
         table.push_str(&format!(
             "    crate::Kernel {{ name: {:?}, spirv: include_bytes!({:?}), needs: {} }},\n",
             k.name,
             path.display().to_string(),
-            k.needs
+            needs
         ));
     }
     table.push_str("];\n");
