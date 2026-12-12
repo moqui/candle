@@ -394,8 +394,20 @@ impl BackendDevice for CudaDevice {
     type Storage = CudaStorage;
 
     fn new(ordinal: usize) -> Result<Self> {
+        // A stream of the device's own, which every thread's work on it joins in order. The per-thread default stream
+        // (upstream's choice) gives each host thread a stream apart, with no order between them: a tensor made by
+        // kernels queued from one thread could be read from another before they ran (a model whose decode steps run
+        // on a thread pool read logits, and states, half written).
+        //
+        // A stream made so puts cudarc in its multi-stream mode, where every buffer's use records an event against
+        // the other streams (decode 106 to 98 tok/s for Qwen4 over two GPUs): with the one stream a device has, its
+        // buffers need none, so the tracking is off.
         let context = cudarc::driver::CudaContext::new(ordinal).w()?;
-        let stream = context.per_thread_stream();
+        let stream = context.new_stream().w()?;
+        // SAFETY: candle queues all of a device's work on its one stream, before any of its buffers is made: no buffer
+        // is used on a stream other than the one it was made on (a tensor moved to another device is copied through
+        // the host, after its own stream's work).
+        unsafe { context.disable_event_tracking() };
         Self::from_context_and_stream(context, stream)
     }
 
