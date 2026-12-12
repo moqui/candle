@@ -33,6 +33,8 @@
 #define K_U8 3
 #define K_U32 4
 #define K_I64 5
+// f64, for casts to and from f32 only: its values are moved as bits (uvec2) and converted in integer arithmetic.
+#define K_F64 6
 
 // Compute classes: the type an operand is worked on in.
 #define C_FLOAT 0
@@ -143,6 +145,68 @@ int64_t f32_to_i64_sat(float f) {
 }
 #endif
 
+// f64 bits (the low word first) to the nearest f32, ties to even, as Rust's `as f32`; NaN stays NaN (quiet). In 64-bit
+// integers, so that the kernel needs shaderInt64 rather than shaderFloat64.
+#if defined(NEED_INT64)
+float f64_bits_to_f32(uvec2 v) {
+    const uint sign = v.y & 0x80000000u;
+    const uint e = (v.y >> 20) & 0x7ffu;
+    const uint64_t m = ((uint64_t(v.y) & 0xfffffUL) << 32) | uint64_t(v.x);
+    if (e == 0x7ffu) {
+        return uintBitsToFloat(m != 0UL ? (sign | 0x7fc00000u | uint(m >> 29)) : (sign | 0x7f800000u));
+    }
+    const int ee = int(e) - 896; // 1023 - 127
+    if (ee >= 255) {
+        return uintBitsToFloat(sign | 0x7f800000u);
+    }
+    if (ee <= 0) {
+        // An f32 subnormal (or zero): the significand, its leading 1 made explicit, shifted to 2^-149's place.
+        const uint s = uint(30 - ee);
+        if (e == 0u || s > 53u) {
+            return uintBitsToFloat(sign);
+        }
+        const uint64_t sig = m | (1UL << 52);
+        uint r = uint(sig >> s);
+        const uint64_t rem = sig & ((1UL << s) - 1UL);
+        const uint64_t half_ulp = 1UL << (s - 1u);
+        if (rem > half_ulp || (rem == half_ulp && (r & 1u) != 0u)) {
+            r += 1u;
+        }
+        return uintBitsToFloat(sign | r);
+    }
+    const uint mm = uint(m >> 29);
+    const uint64_t rem = m & 0x1fffffffUL;
+    uint r = sign | (uint(ee) << 23) | mm;
+    // A carry out of the mantissa moves into the exponent, which is the right result (up to infinity).
+    if (rem > 0x10000000UL || (rem == 0x10000000UL && (mm & 1u) != 0u)) {
+        r += 1u;
+    }
+    return uintBitsToFloat(r);
+}
+#endif
+
+// An f32 as f64 bits (the low word first), exactly.
+uvec2 f32_to_f64_bits(float f) {
+    const uint x = floatBitsToUint(f);
+    const uint sign = x & 0x80000000u;
+    const uint e = (x >> 23) & 0xffu;
+    uint m = x & 0x7fffffu;
+    if (e == 255u) {
+        return uvec2(m << 29, sign | 0x7ff00000u | (m >> 3));
+    }
+    uint ef = e + 896u;
+    if (e == 0u) {
+        if (m == 0u) {
+            return uvec2(0u, sign);
+        }
+        // A subnormal: m * 2^-149 is 1.f * 2^(p - 149), p the place of m's leading 1.
+        const uint p = uint(findMSB(m));
+        ef = p + 874u;
+        m = (m << (23u - p)) & 0x7fffffu;
+    }
+    return uvec2(m << 29, sign | (ef << 20) | (m >> 3));
+}
+
 // Per-operand type definitions: X_T is the stored type, X_CT the compute type, X_CLASS its class, X_LOAD(v) a stored
 // value in the compute type, and X_STORE(v) a compute value as stored.
 
@@ -182,6 +246,11 @@ int64_t f32_to_i64_sat(float f) {
 #define A_CT int64_t
 #define A_CLASS C_I64
 #define A_LOAD(v) (v)
+#elif A_KIND == K_F64
+#define A_T uvec2
+#define A_CT float
+#define A_CLASS C_FLOAT
+#define A_LOAD(v) f64_bits_to_f32(v)
 #endif
 #endif
 
@@ -216,6 +285,11 @@ int64_t f32_to_i64_sat(float f) {
 #define D_CT int64_t
 #define D_CLASS C_I64
 #define D_STORE(v) (v)
+#elif D_KIND == K_F64
+#define D_T uvec2
+#define D_CT float
+#define D_CLASS C_FLOAT
+#define D_STORE(v) f32_to_f64_bits(v)
 #endif
 #endif
 

@@ -905,3 +905,57 @@ fn batched_products_agree_with_the_cpu() -> Result<()> {
     assert_eq!(vulkan::fallback_count("matmul"), before);
     Ok(())
 }
+
+/// f64 to f32 and back on the device, as Rust's `as` casts: rounding to nearest even (ties both
+/// ways), f32's subnormals and its overflow to infinity, f64's subnormals to zero, NaN and the
+/// infinities. To f16 and bf16 an f64 still goes through the CPU, which rounds once.
+#[test]
+fn f64_casts_agree_with_the_cpu() -> Result<()> {
+    let device = dev()?;
+    let one_ulp = f64::from(f32::EPSILON);
+    let values = [
+        0.,
+        -0.,
+        1.,
+        -2.5,
+        std::f64::consts::PI,
+        1. + one_ulp / 2.,         // a tie, to the even 1
+        1. + 3. * one_ulp / 2.,    // a tie, to the even 1 + 2 ulp
+        1. + one_ulp / 2. + 1e-12, // past the tie
+        f64::from(f32::MAX) * 1.5, // to infinity
+        -f64::from(f32::MAX),
+        f64::from(f32::MIN_POSITIVE),
+        f64::from(f32::MIN_POSITIVE) / 3., // an f32 subnormal
+        1.4e-45,                           // f32's least subnormal
+        7e-46,                             // under half of it: zero
+        -1e-310,                           // an f64 subnormal: -0
+        1e300,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ];
+    let c = Tensor::new(&values, &Device::Cpu)?;
+    let g = c.to_device(&device)?;
+    let before = vulkan::fallback_count("to_dtype");
+    let to32 = g.to_dtype(DType::F32)?;
+    let want32 = c.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+    let got32 = to32.to_vec1::<f32>()?;
+    for (i, (w, v)) in want32.iter().zip(&got32).enumerate() {
+        assert!(
+            w.to_bits() == v.to_bits() || (w.is_nan() && v.is_nan()),
+            "{} as f32: cpu {w:e}, vulkan {v:e}",
+            values[i]
+        );
+    }
+    // And back, exactly, f32's subnormals included.
+    let back = to32.to_dtype(DType::F64)?.to_vec1::<f64>()?;
+    for (i, (w, v)) in want32.iter().zip(&back).enumerate() {
+        assert!(
+            f64::from(*w).to_bits() == v.to_bits() || (w.is_nan() && v.is_nan()),
+            "{} as f32 as f64: {v:e}",
+            values[i]
+        );
+    }
+    assert_eq!(vulkan::fallback_count("to_dtype"), before);
+    Ok(())
+}

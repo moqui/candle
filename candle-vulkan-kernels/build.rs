@@ -172,6 +172,19 @@ fn variants() -> Vec<Variant> {
             );
         }
     }
+    // f64 casts to and from f32 (model scripts make f64 scalars and tables and cast them): f64's bits converted in
+    // integer arithmetic. Not to f16 or bf16, which would round twice where the CPU rounds once.
+    v.push(
+        Variant::new("unary_f64_f32".into(), "unary.comp")
+            .define("A_KIND=K_F64")
+            .define("D_KIND=K_F32")
+            .need(EXT_INT64),
+    );
+    v.push(
+        Variant::new("unary_f32_f64".into(), "unary.comp")
+            .define("A_KIND=K_F32")
+            .define("D_KIND=K_F64"),
+    );
     // Products: the tiled one and the matrix-vector one in each float kind, and the cooperative matrix
     // one in f16 and bf16.
     for &(a, ak) in &KINDS[..3] {

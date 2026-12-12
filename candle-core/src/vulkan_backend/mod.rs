@@ -25,8 +25,8 @@
 //!   on NVIDIA and RADV, 128 MiB on lavapipe. Allocating a larger one fails with an error naming
 //!   the limit. Splitting the binding, or keeping such tensors on the host, is for a later version.
 //! - **Offsets and counts** are 32-bit in the kernels; an op past that runs on the CPU.
-//! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32);
-//!   copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
+//! - **Dtypes.** The kernels compute in f32, f16, bf16, u8, u32 and i64 (f16 and bf16 in f32), and
+//!   cast f64 to and from f32; copies move any dtype. A kernel needing a device feature the device lacks (8- or 16-bit
 //!   storage, 64-bit integers, subgroup arithmetic: read from its SPIR-V when it is built) is not
 //!   used, and its ops run on the CPU.
 //!
@@ -220,6 +220,8 @@ fn kind(dtype: DType) -> Option<&'static str> {
         DType::U8 => Some("u8"),
         DType::U32 => Some("u32"),
         DType::I64 => Some("i64"),
+        // Casts to and from f32 only.
+        DType::F64 => Some("f64"),
         _ => None,
     }
 }
