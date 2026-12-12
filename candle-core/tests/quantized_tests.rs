@@ -2020,6 +2020,60 @@ fn packed_matmul_with_a_partial_tile() -> Result<()> {
     Ok(())
 }
 
+/// On a CUDA GPU the indexed product reads each chosen expert's rows (an expert's stride is in its dtype's blocks:
+/// Q8_0's of 32 values, not the k-quants' 256): against each expert's own product on the CPU, within the two inputs'
+/// quantization (q8_1 on the GPU), for an input row shared by a token's choices and a row per choice.
+#[cfg(feature = "cuda")]
+#[test]
+fn indexed_moe_forward_cuda_reads_each_expert() -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    let (experts, n, k, topk, batch) = (5, 32, 512, 2, 4);
+    let ids_v: Vec<u32> = vec![4, 0, 2, 3, 1, 4, 3, 2];
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+        let w = Tensor::randn(0f32, 1.0, (experts, n, k), &Device::Cpu)?;
+        let rows = quantized::QTensor::quantize(&w.reshape((experts * n, k))?, dtype)?;
+        let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
+        let qw =
+            quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (experts, n, k))?)?;
+        let ids = Tensor::from_vec(ids_v.clone(), (batch, topk), dev)?;
+        for x_rows in [1, topk] {
+            let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), &Device::Cpu)?;
+            let got = qw
+                .indexed_moe_forward(&x.to_device(dev)?, &ids)?
+                .to_device(&Device::Cpu)?;
+            for b in 0..batch {
+                for j in 0..topk {
+                    let e = ids_v[b * topk + j] as usize;
+                    let we = Tensor::from_vec(
+                        w.get(e)?.flatten_all()?.to_vec1::<f32>()?,
+                        (n, k),
+                        &Device::Cpu,
+                    )?;
+                    let want = quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(
+                        &we, dtype,
+                    )?)?
+                    .forward(
+                        &x.get(b)?
+                            .get(if x_rows == 1 { 0 } else { j })?
+                            .unsqueeze(0)?,
+                    )?
+                    .squeeze(0)?;
+                    let diff = (got.get(b)?.get(j)? - &want)?
+                        .abs()?
+                        .max(0)?
+                        .to_scalar::<f32>()?;
+                    let scale = want.abs()?.max(0)?.to_scalar::<f32>()?;
+                    assert!(
+                        diff <= 0.02 * scale,
+                        "{dtype:?}, rows {x_rows}, token {b}, choice {j}: off by {diff} of {scale}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The MMQ mixture-of-experts product (a prompt's, on a CUDA GPU) gives what the indexed product gives, for an input
 /// row shared by a token's choices and for a row per choice: experts routed evenly (one column tile each), and
 /// skewed (one expert every token's, several tiles; half of them none) with output rows not a whole number of tiles.
