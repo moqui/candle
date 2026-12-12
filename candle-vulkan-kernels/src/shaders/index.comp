@@ -1,0 +1,74 @@
+#version 450
+// index_select (GATHER undefined) and gather (GATHER defined) on contiguous operands, by element size (ELEM_BITS),
+// with u8, u32 or i64 ids (IDS_BITS 8, 32 or 64; an i64 id is read as two words). An id equal to its type's
+// maximum gives zero, as on the CPU; an id out of range also gives zero, where the CPU reports an error.
+// Written for candle.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n;         // the output's element count
+    uint ids_dim;   // index_select: the number of ids; gather: the ids' size on the dimension
+    uint right;     // the output's elements right of the dimension
+    uint src_dim;   // the source's size on the dimension
+    uint src_right; // the source's elements right of the dimension
+    uint src_off;
+    uint ids_off;
+    uint ids_stride; // index_select: the ids' stride (they are one-dimensional)
+    uint zero;       // always 0, read at run time (see zero())
+} p;
+
+layout(binding = 0) readonly buffer A { E_T a[]; };
+#if IDS_BITS == 8
+layout(binding = 1) readonly buffer I { uint8_t ids[]; };
+#elif IDS_BITS == 32
+layout(binding = 1) readonly buffer I { uint ids[]; };
+#else
+layout(binding = 1) readonly buffer I { uvec2 ids[]; };
+#endif
+layout(binding = 2) writeonly buffer D { E_T d[]; };
+
+// A zero element, as a macro: a function returning an 8- or 16-bit value, or a constant of those
+// types, would need the Int8 or Int16 capability, where a conversion from 32 bits of a push constant
+// needs only the storage capability.
+#if ELEM_BITS == 64
+#define ZERO uvec2(0u, 0u)
+#else
+#define ZERO E_T(p.zero)
+#endif
+
+// The id at position k, or 0xffffffff where the CPU gives zero (the maximum) or an error (out of range).
+uint read_id(uint k) {
+#if IDS_BITS == 8
+    uint v = uint(ids[k]);
+    return v == 0xffu ? 0xffffffffu : v;
+#elif IDS_BITS == 32
+    return ids[k];
+#else
+    uvec2 v = ids[k];
+    return v.y == 0u ? v.x : 0xffffffffu;
+#endif
+}
+
+void main() {
+    uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    uint left = i / (p.ids_dim * p.right);
+    uint rem = i - left * (p.ids_dim * p.right);
+    uint k = rem / p.right;
+    uint r = rem - k * p.right;
+#if defined(GATHER)
+    uint id = read_id(p.ids_off + i);
+#else
+    uint id = read_id(p.ids_off + k * p.ids_stride);
+#endif
+    if (id >= p.src_dim) {
+        d[i] = ZERO;
+        return;
+    }
+    d[i] = a[p.src_off + (left * p.src_dim + id) * p.src_right + r];
+}

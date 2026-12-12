@@ -1,0 +1,204 @@
+#version 450
+// Reductions over any set of dimensions: sum, min and max (OP 0, 1, 2) into A_KIND, or with ARG defined argmin and
+// argmax (OP 0, 1) into u32 indices. Each output element reduces n_red elements at the strided offsets of the
+// reduced dimensions from its own base. In mode 0 a workgroup reduces one output element (a tree in shared memory,
+// as ggml-vulkan's sum_rows.comp, llama.cpp, MIT, see LICENSE-ggml; with SUBGROUP defined, subgroup operations
+// first); in mode 1, for short reductions, an invocation reduces one output element alone. Ties in argmin and
+// argmax go to the lowest index, as on the CPU. NaN is skipped by min, max, argmin and argmax, as the
+// CUDA backend does, where the CPU's result depends on where the NaN is: a reduction of NaN alone
+// gives the identity (+inf for min, -inf for max, index 0). Sums propagate NaN, as everywhere.
+
+#include "common.glsl"
+#if defined(SUBGROUP)
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#endif
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint OP = 0;
+
+layout(push_constant) uniform Params {
+    uint n_out;
+    uint n_red;
+    uint a_off;
+    uint rank_o;
+    uint rank_r;
+    uint mode;
+    uint dims_o[MAX_DIMS];
+    uint strides_o[MAX_DIMS];
+    uint dims_r[MAX_DIMS];
+    uint strides_r[MAX_DIMS];
+} p;
+
+layout(binding = 0) readonly buffer A { A_T a[]; };
+#if defined(ARG)
+layout(binding = 1) writeonly buffer D { uint d[]; };
+#else
+layout(binding = 1) writeonly buffer D { A_T d[]; };
+#endif
+
+#if A_CLASS == C_FLOAT
+#define ACC float
+#define ACC_MAX uintBitsToFloat(0x7f800000u)
+#define ACC_MIN uintBitsToFloat(0xff800000u)
+#define ACC_ZERO 0.0
+#elif A_CLASS == C_UINT
+#define ACC uint
+#define ACC_MAX 0xffffffffu
+#define ACC_MIN 0u
+#define ACC_ZERO 0u
+#else
+#define ACC int64_t
+#define ACC_MAX int64_t(0x7fffffffffffffffl)
+#define ACC_MIN int64_t(0x8000000000000000l)
+#define ACC_ZERO int64_t(0)
+#endif
+
+#if A_KIND == K_F32
+#define STORE(v) (v)
+#elif A_KIND == K_F16
+#define STORE(v) uint16_t(f32_to_f16(v))
+#elif A_KIND == K_BF16
+#define STORE(v) uint16_t(f32_to_bf16(v))
+#elif A_KIND == K_U8
+#define STORE(v) uint8_t((v) & 0xffu)
+#else
+#define STORE(v) (v)
+#endif
+
+#if defined(ARG)
+// OP 0: argmin, 1: argmax.
+ACC identity() {
+    return OP == 0 ? ACC_MAX : ACC_MIN;
+}
+
+bool better(ACC v, uint i, ACC bv, uint bi) {
+    if (OP == 0) {
+        return v < bv || (v == bv && i < bi);
+    }
+    return v > bv || (v == bv && i < bi);
+}
+#else
+// OP 0: sum, 1: min, 2: max.
+ACC identity() {
+    return OP == 0 ? ACC_ZERO : (OP == 1 ? ACC_MAX : ACC_MIN);
+}
+
+ACC combine(ACC x, ACC y) {
+    if (OP == 0) {
+        return x + y;
+    }
+    if (OP == 1) {
+        return y < x ? y : x;
+    }
+    return y > x ? y : x;
+}
+#endif
+
+uint base_of(uint o) {
+    uint off;
+    STRIDED_OFFSET(off, o, p.rank_o, p.dims_o, p.strides_o);
+    return p.a_off + off;
+}
+
+ACC load(uint base, uint r) {
+    uint off;
+    STRIDED_OFFSET(off, r, p.rank_r, p.dims_r, p.strides_r);
+    return ACC(A_LOAD(a[base + off]));
+}
+
+shared ACC sh_v[WG_SIZE];
+#if defined(ARG)
+shared uint sh_i[WG_SIZE];
+#endif
+
+void main() {
+    if (p.mode == 1u) {
+        uint o = global_index();
+        if (o >= p.n_out) {
+            return;
+        }
+        uint base = base_of(o);
+        ACC acc = identity();
+#if defined(ARG)
+        uint best = 0xffffffffu;
+        for (uint r = 0u; r < p.n_red; r++) {
+            ACC v = load(base, r);
+            if (better(v, r, acc, best)) {
+                acc = v;
+                best = r;
+            }
+        }
+        d[o] = best == 0xffffffffu ? 0u : best;
+#else
+        for (uint r = 0u; r < p.n_red; r++) {
+            acc = combine(acc, load(base, r));
+        }
+        d[o] = STORE(acc);
+#endif
+        return;
+    }
+
+    // Mode 0: the whole workgroup on one output element; o is uniform across it.
+    uint o = workgroup_index();
+    if (o >= p.n_out) {
+        return;
+    }
+    uint tid = gl_LocalInvocationID.x;
+    uint base = base_of(o);
+    ACC acc = identity();
+#if defined(ARG)
+    uint best = 0xffffffffu;
+    for (uint r = tid; r < p.n_red; r += WG_SIZE) {
+        ACC v = load(base, r);
+        if (better(v, r, acc, best)) {
+            acc = v;
+            best = r;
+        }
+    }
+    sh_v[tid] = acc;
+    sh_i[tid] = best;
+    barrier();
+    [[unroll]] for (uint s = WG_SIZE / 2u; s > 0u; s >>= 1) {
+        if (tid < s && better(sh_v[tid + s], sh_i[tid + s], sh_v[tid], sh_i[tid])) {
+            sh_v[tid] = sh_v[tid + s];
+            sh_i[tid] = sh_i[tid + s];
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        d[o] = sh_i[0] == 0xffffffffu ? 0u : sh_i[0];
+    }
+#else
+    for (uint r = tid; r < p.n_red; r += WG_SIZE) {
+        acc = combine(acc, load(base, r));
+    }
+#if defined(SUBGROUP)
+    ACC part = OP == 0 ? subgroupAdd(acc) : (OP == 1 ? subgroupMin(acc) : subgroupMax(acc));
+    if (subgroupElect()) {
+        sh_v[gl_SubgroupID] = part;
+    }
+    barrier();
+    if (tid == 0u) {
+        ACC total = sh_v[0];
+        for (uint s = 1u; s < gl_NumSubgroups; s++) {
+            total = combine(total, sh_v[s]);
+        }
+        d[o] = STORE(total);
+    }
+#else
+    sh_v[tid] = acc;
+    barrier();
+    [[unroll]] for (uint s = WG_SIZE / 2u; s > 0u; s >>= 1) {
+        if (tid < s) {
+            sh_v[tid] = combine(sh_v[tid], sh_v[tid + s]);
+        }
+        barrier();
+    }
+    if (tid == 0u) {
+        d[o] = STORE(sh_v[0]);
+    }
+#endif
+#endif
+}

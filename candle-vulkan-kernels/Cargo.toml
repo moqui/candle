@@ -1,0 +1,12 @@
+[package]
+name = "candle-vulkan-kernels"
+version = "0.11.1"
+edition = "2021"
+
+description = "Vulkan compute shaders for Candle, compiled to SPIR-V by glslc at build time"
+repository = "https://github.com/huggingface/candle"
+keywords = ["blas", "tensor", "machine-learning"]
+categories = ["science"]
+license = "MIT OR Apache-2.0"
+
+[dependencies]

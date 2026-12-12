@@ -604,6 +604,12 @@ pub fn metal_is_available() -> bool {
     cfg!(feature = "metal")
 }
 
+/// Whether candle was built with Vulkan and the machine has a Vulkan device (this opens the Vulkan
+/// loader).
+pub fn vulkan_is_available() -> bool {
+    cfg!(feature = "vulkan") && crate::vulkan::list_devices().is_ok_and(|d| !d.is_empty())
+}
+
 pub fn with_avx() -> bool {
     crate::cpu::features::get().avx2
 }

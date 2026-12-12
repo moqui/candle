@@ -1,0 +1,29 @@
+#version 450
+// Two-dimensional copy by element size, as cudaMemcpy2D in elements: d1 rows of d2 elements, from rows src_stride
+// apart into rows dst_stride apart. Written for candle.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n; // d1 * d2
+    uint d2;
+    uint src_stride;
+    uint dst_stride;
+    uint src_off;
+    uint dst_off;
+} p;
+
+layout(binding = 0) readonly buffer A { E_T a[]; };
+layout(binding = 1) writeonly buffer D { E_T d[]; };
+
+void main() {
+    uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    uint row = i / p.d2;
+    uint col = i - row * p.d2;
+    d[p.dst_off + row * p.dst_stride + col] = a[p.src_off + row * p.src_stride + col];
+}

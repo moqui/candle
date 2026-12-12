@@ -1,0 +1,35 @@
+#version 450
+// Sets every element of a strided view to one value, given as its bits. Written for candle.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint rank;
+    uint flags; // bit 0: the view is contiguous
+    uint d_off;
+    uint lo; // the value's bits: the low 32, and the high 32 for 64-bit elements
+    uint hi;
+    uint dims[MAX_DIMS];
+    uint d_strides[MAX_DIMS];
+} p;
+
+layout(binding = 0) writeonly buffer D { E_T d[]; };
+
+void main() {
+    uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    uint dst = i;
+    if ((p.flags & 1u) == 0u) {
+        STRIDED_OFFSET(dst, i, p.rank, p.dims, p.d_strides);
+    }
+#if ELEM_BITS == 64
+    d[p.d_off + dst] = uvec2(p.lo, p.hi);
+#else
+    d[p.d_off + dst] = E_T(p.lo);
+#endif
+}

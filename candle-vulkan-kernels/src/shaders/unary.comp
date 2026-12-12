@@ -1,0 +1,185 @@
+#version 450
+// Elementwise unary ops and casts: d[d_off + i] = op(a[a_off + strided(i)]), converted from A_KIND to D_KIND.
+// OP (a specialization constant) picks the op; the math ops run on the float kinds only, and casts (OP 0) between
+// any two kinds. The op formulas for gelu, gelu_erf and silu, and the erf approximation, are ported from
+// ggml-vulkan's unary.comp (llama.cpp, MIT; see LICENSE-ggml).
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint OP = 0;
+
+#define OP_COPY 0
+#define OP_EXP 1
+#define OP_LOG 2
+#define OP_SIN 3
+#define OP_COS 4
+#define OP_ABS 5
+#define OP_NEG 6
+#define OP_RECIP 7
+#define OP_SQR 8
+#define OP_SQRT 9
+#define OP_GELU 10
+#define OP_GELU_ERF 11
+#define OP_ERF 12
+#define OP_RELU 13
+#define OP_SILU 14
+#define OP_TANH 15
+#define OP_FLOOR 16
+#define OP_CEIL 17
+#define OP_ROUND 18
+#define OP_SIGN 19
+#define OP_AFFINE 20
+#define OP_ELU 21
+#define OP_POWF 22
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint rank;
+    uint flags; // bit 0: the source is contiguous
+    uint a_off;
+    uint d_off;
+    float p0; // affine: mul; elu: alpha; powf: the exponent
+    float p1; // affine: add
+    uint dims[MAX_DIMS];
+    uint a_strides[MAX_DIMS];
+} p;
+
+layout(binding = 0) readonly buffer A { A_T a[]; };
+layout(binding = 1) writeonly buffer D { D_T d[]; };
+
+#if A_CLASS == C_FLOAT
+// Abramowitz and Stegun 7.1.26, as ggml's gelu_erf.
+float erf_approx(float v) {
+    const float p_erf = 0.3275911;
+    const float a1 = 0.254829592;
+    const float a2 = -0.284496736;
+    const float a3 = 1.421413741;
+    const float a4 = -1.453152027;
+    const float a5 = 1.061405429;
+    float x = abs(v);
+    float t = 1.0 / (1.0 + p_erf * x);
+    float y = 1.0 - (((((a5 * t + a4) * t) + a3) * t + a2) * t + a1) * t * exp(-x * x);
+    return v < 0.0 ? -y : y;
+}
+
+// tanh on its whole range: past |x| = 10 it is 1 to f32's precision, and some drivers' tanh overflow there.
+float tanh_safe(float x) {
+    return tanh(clamp(x, -10.0, 10.0));
+}
+
+// x^y as Rust's powf has it, where GLSL's pow is undefined (x <= 0).
+float powf_rust(float x, float y) {
+    if (x > 0.0) {
+        return pow(x, y);
+    }
+    bool odd_int = floor(y) == y && mod(y, 2.0) != 0.0;
+    if (x == 0.0) {
+        float r = y > 0.0 ? 0.0 : (y == 0.0 ? 1.0 : uintBitsToFloat(0x7f800000u));
+        // -0 to an odd integer power keeps its sign: powf(-0.0, 3.0) is -0.0.
+        return (odd_int && (floatBitsToUint(x) & 0x80000000u) != 0u) ? -r : r;
+    }
+    if (isnan(x)) {
+        return y == 0.0 ? 1.0 : x;
+    }
+    // A negative base: defined for integer exponents only.
+    if (floor(y) != y) {
+        return uintBitsToFloat(0x7fc00000u);
+    }
+    float r = pow(-x, y);
+    return odd_int ? -r : r;
+}
+
+float apply(float x) {
+    switch (OP) {
+    case OP_EXP:
+        return exp(x);
+    case OP_LOG:
+        return log(x);
+    case OP_SIN:
+        return sin(x);
+    case OP_COS:
+        return cos(x);
+    case OP_ABS:
+        return abs(x);
+    case OP_NEG:
+        return -x;
+    case OP_RECIP:
+        return 1.0 / x;
+    case OP_SQR:
+        return x * x;
+    case OP_SQRT:
+        return sqrt(x);
+    case OP_GELU: {
+        const float SQRT_2_OVER_PI = 0.79788456080286535587989211986876;
+        return 0.5 * x * (1.0 + tanh_safe(SQRT_2_OVER_PI * x * (1.0 + 0.044715 * x * x)));
+    }
+    case OP_GELU_ERF:
+        return 0.5 * x * (1.0 + erf_approx(x * 0.70710678118654752440084436210484));
+    case OP_ERF:
+        return erf_approx(x);
+    case OP_RELU:
+        return x > 0.0 ? x : 0.0;
+    case OP_SILU:
+        return x / (1.0 + exp(-x));
+    case OP_TANH:
+        return tanh_safe(x);
+    case OP_FLOOR:
+        return floor(x);
+    case OP_CEIL:
+        return ceil(x);
+    case OP_ROUND: {
+        // Half away from zero, as Rust's round.
+        float t = trunc(x);
+        return abs(x - t) >= 0.5 ? t + sign(x) : t;
+    }
+    case OP_SIGN:
+        return x > 0.0 ? 1.0 : (x < 0.0 ? -1.0 : 0.0);
+    case OP_AFFINE:
+        return x * p.p0 + p.p1;
+    case OP_ELU:
+        return x >= 0.0 ? x : p.p0 * (exp(x) - 1.0);
+    case OP_POWF:
+        return powf_rust(x, p.p0);
+    default:
+        return x;
+    }
+}
+#endif
+
+D_CT convert(A_CT v) {
+#if A_CLASS == C_FLOAT && D_CLASS == C_FLOAT
+    return apply(v);
+#elif A_CLASS == C_FLOAT && D_KIND == K_U8
+    return f32_to_u8_sat(v);
+#elif A_CLASS == C_FLOAT && D_KIND == K_U32
+    return f32_to_u32_sat(v);
+#elif A_CLASS == C_FLOAT && D_CLASS == C_I64
+    return f32_to_i64_sat(v);
+#elif A_CLASS == C_UINT && D_CLASS == C_FLOAT
+    return float(v);
+#elif A_CLASS == C_UINT && D_CLASS == C_UINT
+    return v;
+#elif A_CLASS == C_UINT && D_CLASS == C_I64
+    return int64_t(v);
+#elif A_CLASS == C_I64 && D_CLASS == C_FLOAT
+    return float(v);
+#elif A_CLASS == C_I64 && D_CLASS == C_UINT
+    return uint(v);
+#else
+    return v;
+#endif
+}
+
+void main() {
+    uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    uint src = i;
+    if ((p.flags & 1u) == 0u) {
+        STRIDED_OFFSET(src, i, p.rank, p.dims, p.a_strides);
+    }
+    d[p.d_off + i] = D_STORE(convert(A_LOAD(a[p.a_off + src])));
+}
