@@ -864,6 +864,16 @@ fn products_agree_with_the_cpu() -> Result<()> {
             product_agrees(&at, &bt, &device, &format!("{what}, both transposed"))?;
         }
     }
+    // A product large enough for the large cooperative tile (64 workgroups of 128 x 128), with
+    // the rhs contiguous and transposed as a weight is.
+    let a = pseudo_random(&[1024, 64], 50)?;
+    let b = pseudo_random(&[64, 1024], 51)?;
+    for dtype in [DType::F32, DType::F16, DType::BF16] {
+        let (a, b) = (a.to_dtype(dtype)?, b.to_dtype(dtype)?);
+        product_agrees(&a, &b, &device, "(1024, 64) x (64, 1024)")?;
+        let bt = b.t()?.contiguous()?.t()?;
+        product_agrees(&a, &bt, &device, "(1024, 64) x (64, 1024), rhs transposed")?;
+    }
     assert_eq!(vulkan::fallback_count("matmul"), before);
     Ok(())
 }
@@ -914,6 +924,18 @@ fn batched_products_agree_with_the_cpu() -> Result<()> {
         let z = pseudo_random(&[2, 3, 2, 6, 4], 10)?.to_dtype(dtype)?;
         product_agrees(&yp, &z, &device, "batch dimensions that do not merge")?;
     }
+    // More batches than one dispatch takes (65535 along z), on the tiled and the matrix-vector
+    // kernels.
+    let many = 65535 + 3;
+    let a = pseudo_random(&[many, 2, 3], 13)?;
+    let b = pseudo_random(&[many, 3, 2], 14)?;
+    product_agrees(&a, &b, &device, "65538 batches")?;
+    product_agrees(
+        &a.narrow(1, 0, 1)?.contiguous()?,
+        &b,
+        &device,
+        "65538 batches of a row",
+    )?;
     assert_eq!(vulkan::fallback_count("matmul"), before);
     Ok(())
 }

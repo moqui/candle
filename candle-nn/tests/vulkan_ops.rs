@@ -117,6 +117,25 @@ fn softmax_and_norms_agree() -> Result<()> {
                 &candle_nn::ops::layer_norm(&xg, &ag, &bg, 1e-5)?,
                 &format!("layer_norm {what}"),
             )?;
+            // alpha and beta at an offset in their storage.
+            let wide = Tensor::cat(&[&alpha, &beta, &alpha], 0)?;
+            let (ao, bo) = (wide.narrow(0, 1, cols)?, wide.narrow(0, cols + 2, cols)?);
+            let (ao32, bo32) = (ao.to_dtype(DType::F32)?, bo.to_dtype(DType::F32)?);
+            let wide_g = wide.to_device(&device)?;
+            let (aog, bog) = (
+                wide_g.narrow(0, 1, cols)?,
+                wide_g.narrow(0, cols + 2, cols)?,
+            );
+            agree(
+                &candle_nn::ops::rms_norm(&x32, &ao32, 1e-6)?,
+                &candle_nn::ops::rms_norm(&xg, &aog, 1e-6)?,
+                &format!("rms_norm, alpha at an offset {what}"),
+            )?;
+            agree(
+                &candle_nn::ops::layer_norm(&x32, &ao32, &bo32, 1e-5)?,
+                &candle_nn::ops::layer_norm(&xg, &aog, &bog, 1e-5)?,
+                &format!("layer_norm, alpha and beta at offsets {what}"),
+            )?;
             // A row of a larger tensor, at an offset.
             agree(
                 &candle_nn::ops::softmax_last_dim(&x32.narrow(0, 1, 2)?)?,
@@ -164,6 +183,35 @@ fn rotary_embeddings_agree() -> Result<()> {
                 &format!("rope_thd, {what} cos"),
             )?;
         }
+        // cos and sin at an offset (a table of more positions, from position 2), and x at an
+        // offset (the second sequence of a batch).
+        use candle_nn::rotary_emb::{rope, rope_i, rope_thd};
+        let at_offset = |t: &Tensor| -> Result<Tensor> {
+            let junk = Tensor::ones((2, t.dim(1)?), dtype, &Device::Cpu)?;
+            Tensor::cat(&[&junk, t], 0)?.narrow(0, 2, t.dim(0)?)
+        };
+        let (cs, sn) = (at_offset(&cos)?, at_offset(&sin)?);
+        let (cs_g, sn_g) = (g(&cs)?, g(&sn)?);
+        assert!(cs_g.layout().start_offset() > 0 && cs_g.is_contiguous());
+        let x1 = x.narrow(0, 1, 1)?;
+        let x1g = g(&x)?.narrow(0, 1, 1)?;
+        assert!(x1g.layout().start_offset() > 0);
+        agree(
+            &rope(&f(&x1)?, &f(&cs)?, &f(&sn)?)?,
+            &rope(&x1g, &cs_g, &sn_g)?,
+            "rope, x, cos and sin at offsets",
+        )?;
+        agree(
+            &rope_i(&f(&x1)?, &f(&cs)?, &f(&sn)?)?,
+            &rope_i(&x1g, &cs_g, &sn_g)?,
+            "rope_i, x, cos and sin at offsets",
+        )?;
+        let xt1 = xt.narrow(0, 1, 1)?;
+        agree(
+            &rope_thd(&f(&xt1)?, &f(&cs)?, &f(&sn)?)?,
+            &rope_thd(&g(&xt)?.narrow(0, 1, 1)?, &cs_g, &sn_g)?,
+            "rope_thd, x, cos and sin at offsets",
+        )?;
     }
     assert_eq!(counts(), before);
     Ok(())

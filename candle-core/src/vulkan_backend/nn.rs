@@ -61,7 +61,9 @@ impl VulkanStorage {
             let Some(off) = contiguous_offset(pl) else {
                 return Ok(None);
             };
-            if s.dtype != self.dtype || pl.shape().elem_count() < cols {
+            // The kernel reads alpha (and beta) at off + i for i below cols.
+            let fits = u32::try_from(off as usize + cols).is_ok();
+            if s.dtype != self.dtype || pl.shape().elem_count() < cols || !fits {
                 return Ok(None);
             }
             offs[i] = off;

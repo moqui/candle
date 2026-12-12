@@ -301,25 +301,33 @@ impl VulkanStorage {
             DType::BF16 => caps.coopmat_bf16,
             _ => None,
         };
-        let cm_kernel = coopmat_shape
-            .and_then(|_| inner_dev.kernel(&format!("matmul_cm_{}", kind(self.dtype)?)))
-            .zip(coopmat_shape);
-        let (kernel, tile, coopmat) = match cm_kernel {
-            Some((kernel, shape)) => (
-                kernel,
-                coopmat_tile(shape, caps.subgroup_size, n, m, b),
-                true,
-            ),
+        // The cooperative tile where the device has it and can run it, else the scalar one; a
+        // product neither can run goes to the CPU.
+        let usable = |tile: &Tile, coopmat: bool| {
+            tile.is_valid(coopmat)
+                && tile.shared_bytes(coopmat) <= caps.max_shared
+                && tile.block <= caps.max_workgroup_invocations
+                && tile.block <= caps.max_workgroup_size_x
+        };
+        let cooperative = coopmat_shape
+            .and_then(|shape| {
+                let kernel = inner_dev.kernel(&format!("matmul_cm_{}", kind(self.dtype)?))?;
+                Some((kernel, coopmat_tile(shape, caps.subgroup_size, n, m, b)))
+            })
+            .filter(|(_, tile)| usable(tile, true));
+        let (kernel, tile) = match cooperative {
+            Some((kernel, tile)) => (kernel, tile),
             None => {
                 let Some(kernel) = inner_dev.kernel(&format!("matmul_{a}")) else {
                     return Ok(false);
                 };
-                (kernel, scalar_tile(inner_dev.info.vendor_id, n, m), false)
+                let tile = scalar_tile(inner_dev.info.vendor_id, n, m);
+                if !usable(&tile, false) {
+                    return Ok(false);
+                }
+                (kernel, tile)
             }
         };
-        if !tile.is_valid(coopmat) || tile.shared_bytes(coopmat) > caps.max_shared {
-            return Ok(false);
-        }
         // A: element (row j of n, k) of the rhs; B: element (row i of m, k) of the lhs.
         let (a_rs, a_ks) = (rs[1], rs[0]);
         let (b_rs, b_ks) = (ls[0], ls[1]);
