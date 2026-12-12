@@ -534,8 +534,11 @@ impl DeviceInner {
             (size_control && p13.max_subgroup_size <= 128).then_some(p13.max_subgroup_size);
         let memory_model = f12.vulkan_memory_model == vk::TRUE;
         let bf16_type = has_bf16 && fbf.shader_bfloat16_type == vk::TRUE;
-        // The cooperative matrix shapes, for kernels that run whole subgroups of a known size.
+        // The cooperative matrix shapes, for kernels that run whole subgroups of a known size; not
+        // on a software device (lavapipe's are emulated, slower than the scalar kernels and slow to
+        // compile).
         let (coopmat_f16, coopmat_bf16) = if has_coopmat
+            && info.device_type != VulkanDeviceType::Cpu
             && fcm.cooperative_matrix == vk::TRUE
             && memory_model
             && f12.shader_float16 == vk::TRUE

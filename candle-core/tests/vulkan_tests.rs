@@ -883,6 +883,18 @@ fn batched_products_agree_with_the_cpu() -> Result<()> {
         let w = pseudo_random(&[24, 70], 3)?.to_dtype(dtype)?;
         let wb = w.broadcast_as((2, 3, 24, 70))?;
         product_agrees(&a, &wb, &device, "a broadcast rhs")?;
+        // One row per batch with a shared weight (a decode step of several sequences), and
+        // sequences of a strided batch (a narrowed one, whose rows do not follow on).
+        let rows = pseudo_random(&[6, 1, 24], 11)?.to_dtype(dtype)?;
+        let w6 = w.broadcast_as((6, 24, 70))?;
+        product_agrees(&rows, &w6, &device, "one row per batch, a broadcast rhs")?;
+        let wide = pseudo_random(&[2, 3, 40, 24], 12)?.to_dtype(dtype)?;
+        product_agrees(
+            &wide.narrow(2, 1, 37)?,
+            &wb,
+            &device,
+            "a strided batch, a broadcast rhs",
+        )?;
         // Attention: q (b, h, t, d) x k^T, then the weights x v.
         let q = pseudo_random(&[2, 4, 9, 16], 4)?.to_dtype(dtype)?;
         let kk = pseudo_random(&[2, 4, 9, 16], 5)?.to_dtype(dtype)?;

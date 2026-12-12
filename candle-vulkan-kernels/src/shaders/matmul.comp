@@ -46,6 +46,10 @@ layout(constant_id = 10) const uint WARP = 32;
 // How each tile is loaded: 0 with consecutive invocations along K, 1 along the rows (an operand contiguous in its rows).
 layout(constant_id = 11) const uint A_ROWS_FAST = 0;
 layout(constant_id = 12) const uint B_ROWS_FAST = 0;
+// Whether an operand is read 16 bytes at a time (VEC elements, along K): contiguous in K, with its offsets, strides and K
+// multiples of VEC. As ggml's LOAD_VEC_A and LOAD_VEC_B.
+layout(constant_id = 13) const uint A_VEC = 0;
+layout(constant_id = 14) const uint B_VEC = 0;
 
 layout(push_constant) uniform Params {
     uint M;
@@ -68,6 +72,36 @@ layout(push_constant) uniform Params {
 
 layout(binding = 0) readonly buffer A { A_T a[]; };
 layout(binding = 1) readonly buffer B { A_T b[]; };
+// The same buffers, 16 bytes to an element.
+layout(binding = 0) readonly buffer AV { uvec4 av[]; };
+layout(binding = 1) readonly buffer BV { uvec4 bv[]; };
+
+#if A_KIND == K_F32
+#define VEC 4
+#else
+#define VEC 8
+#endif
+
+// The VEC values of 16 bytes, in order.
+void unpack(uvec4 u, out float v[VEC]) {
+#if A_KIND == K_F32
+    v[0] = uintBitsToFloat(u.x);
+    v[1] = uintBitsToFloat(u.y);
+    v[2] = uintBitsToFloat(u.z);
+    v[3] = uintBitsToFloat(u.w);
+#else
+    [[unroll]] for (uint i = 0; i < 4; i++) {
+#if A_KIND == K_F16
+        const vec2 h = unpackHalf2x16(u[i]);
+        v[2 * i] = h.x;
+        v[2 * i + 1] = h.y;
+#else
+        v[2 * i] = uintBitsToFloat(u[i] << 16);
+        v[2 * i + 1] = uintBitsToFloat(u[i] & 0xffff0000u);
+#endif
+    }
+#endif
+}
 layout(binding = 2) writeonly buffer D { D_T d[]; };
 
 #if defined(COOPMAT)
@@ -86,6 +120,29 @@ shared float stage[TM * TN * (BLOCK_SIZE / WARP)];
 
 void load_tiles(uint ir, uint ic, uint block, uint a_base, uint b_base) {
     const uint tid = gl_LocalInvocationID.x;
+    if (A_VEC != 0) {
+        [[unroll]] for (uint i = 0; i < (BM * BK / VEC + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
+            const uint e = i * BLOCK_SIZE + tid;
+            if (BM * BK % (VEC * BLOCK_SIZE) != 0 && e >= BM * BK / VEC) {
+                break;
+            }
+            const uint r = e / (BK / VEC);
+            const uint kk = (e % (BK / VEC)) * VEC;
+            const uint row = ir * BM + r;
+            const uint k = block + kk;
+            float v[VEC];
+            if (row < p.M && k < p.K) {
+                unpack(av[(a_base + row * p.a_rs + k) / VEC], v);
+            } else {
+                [[unroll]] for (uint j = 0; j < VEC; j++) {
+                    v[j] = 0.0;
+                }
+            }
+            [[unroll]] for (uint j = 0; j < VEC; j++) {
+                buf_a[r * SH_STRIDE + kk + j] = SH_T(v[j]);
+            }
+        }
+    } else
     [[unroll]] for (uint i = 0; i < BM * BK / BLOCK_SIZE; i++) {
         const uint e = i * BLOCK_SIZE + tid;
         const uint r = A_ROWS_FAST != 0 ? e % BM : e / BK;
@@ -98,6 +155,29 @@ void load_tiles(uint ir, uint ic, uint block, uint a_base, uint b_base) {
         }
         buf_a[r * SH_STRIDE + kk] = SH_T(v);
     }
+    if (B_VEC != 0) {
+        [[unroll]] for (uint i = 0; i < (BN * BK / VEC + BLOCK_SIZE - 1) / BLOCK_SIZE; i++) {
+            const uint e = i * BLOCK_SIZE + tid;
+            if (BN * BK % (VEC * BLOCK_SIZE) != 0 && e >= BN * BK / VEC) {
+                break;
+            }
+            const uint r = e / (BK / VEC);
+            const uint kk = (e % (BK / VEC)) * VEC;
+            const uint row = ic * BN + r;
+            const uint k = block + kk;
+            float v[VEC];
+            if (row < p.N && k < p.K) {
+                unpack(bv[(b_base + row * p.b_rs + k) / VEC], v);
+            } else {
+                [[unroll]] for (uint j = 0; j < VEC; j++) {
+                    v[j] = 0.0;
+                }
+            }
+            [[unroll]] for (uint j = 0; j < VEC; j++) {
+                buf_b[r * SH_STRIDE + kk + j] = SH_T(v[j]);
+            }
+        }
+    } else
     [[unroll]] for (uint i = 0; i < BN * BK / BLOCK_SIZE; i++) {
         const uint e = i * BLOCK_SIZE + tid;
         const uint r = B_ROWS_FAST != 0 ? e % BN : e / BK;

@@ -5,18 +5,24 @@
 //! Each operand is read by its own strides, so transposed and broadcast operands need no copy:
 //! the two matrix strides of each, and up to two groups of batch dimensions, which the batch
 //! dimensions of both operands are merged into. Operands whose batch dimensions do not merge into
-//! two groups are copied contiguous first.
+//! two groups are copied contiguous first. A product whose rhs is the same for every batch (a
+//! weight broadcast over a batch of sequences), with the lhs's batches one after another, is one
+//! product of all their rows. An operand contiguous in K whose offsets and strides allow it is read
+//! 16 bytes at a time.
 //!
 //! The tile shapes are ggml-vulkan's (llama.cpp's `ggml_vk_load_shaders`): with cooperative
 //! matrices a large, medium and small tile; without them a medium and a small one, with warps of
 //! 64 on AMD and 32 elsewhere. As ggml picks them, a product with a side of 32 or less takes the
-//! small tile, one with a side of 64 or less the medium one, and the rest the large one.
+//! small tile, one with a side of 64 or less the medium one, and the rest the large one, but only
+//! where it makes 64 workgroups or more (fewer leave a large GPU's cores idle).
 
 use super::{kind, Push, VulkanStorage};
 use crate::{DType, Layout, Result};
 
 /// The most workgroups one dispatch has along y and z.
 const MAX_GROUPS_YZ: usize = 65535;
+/// The fewest large tiles a product takes the large tile for.
+const LARGE_TILES_MIN: usize = 64;
 
 /// A tile shape: matmul.comp's specialization constants 0 to 10.
 #[derive(Debug, Clone, Copy)]
@@ -35,7 +41,7 @@ struct Tile {
 }
 
 impl Tile {
-    fn specs(&self, a_rows_fast: bool, b_rows_fast: bool) -> [u32; 13] {
+    fn specs(&self, a_rows_fast: bool, b_rows_fast: bool, a_vec: bool, b_vec: bool) -> [u32; 15] {
         [
             self.block,
             self.bm,
@@ -50,6 +56,8 @@ impl Tile {
             self.warp,
             a_rows_fast as u32,
             b_rows_fast as u32,
+            a_vec as u32,
+            b_vec as u32,
         ]
     }
 
@@ -130,17 +138,22 @@ fn scalar_tile(vendor_id: u32, rows_a: usize, rows_b: usize) -> Tile {
     }
 }
 
-/// The tile for a product of `rows_a` by `rows_b` with cooperative matrices of `shape`, in subgroups
-/// of `warp`.
-fn coopmat_tile(shape: [u32; 3], warp: u32, rows_a: usize, rows_b: usize) -> Tile {
+/// The tile for a product of `rows_a` by `rows_b` (in `batches`) with cooperative matrices of
+/// `shape`, in subgroups of `warp`.
+fn coopmat_tile(shape: [u32; 3], warp: u32, rows_a: usize, rows_b: usize, batches: usize) -> Tile {
     let [tm, tn, tk] = shape;
     let bk = if 16 % tk == 0 { 16 } else { tk };
     // A warp holds at most 4 x 4 accumulators (ggml's large tile with 16 x 16 matrices): with
     // smaller matrices the large tile is the medium one.
     let w_max = 4 * tm.min(tn);
+    // The large tile only where it still makes enough workgroups to fill a large GPU (ggml's
+    // coopmat2 selector weighs the tiles against the device's cores in the same way): a product of
+    // 155 rows by 3072 makes 48 large tiles, which leave a 70-SM card's SMs idle, and 144 medium
+    // ones.
+    let large_tiles = rows_a.div_ceil(128) * rows_b.div_ceil(128) * batches;
     let (block, b, w) = if rows_a <= 32 || rows_b <= 32 {
         (warp, 32, 32)
-    } else if rows_a <= 64 || rows_b <= 64 || w_max < 64 {
+    } else if rows_a <= 64 || rows_b <= 64 || w_max < 64 || large_tiles < LARGE_TILES_MIN {
         (4 * warp, 64, 32)
     } else {
         (4 * warp, 128, 64)
@@ -233,14 +246,30 @@ impl VulkanStorage {
         if b * m * n == 0 {
             return Ok(Some(out));
         }
-        let (outer, inner) = match groups.as_slice() {
+        let (mut outer, mut inner) = match groups.as_slice() {
             [] => ((1, 0, 0), (1, 0, 0)),
             [g] => ((1, 0, 0), *g),
             [o, i] => (*o, *i),
             _ => unreachable!("at most two groups"),
         };
-        let ls = &lhs_l.stride()[rank - 2..];
+        let mut ls = [lhs_l.stride()[rank - 2], lhs_l.stride()[rank - 1]];
         let rs = &rhs_l.stride()[rank - 2..];
+        let (mut b, mut m) = (b, m);
+        // One rhs for every batch (a weight broadcast over a batch of sequences) with the lhs's
+        // batches one after another: a single product of all their rows, so that the tiles are
+        // filled across the batches (one of 5 x 20 rows rather than 5 of 20).
+        if let [(count, l_stride, 0)] = groups.as_slice() {
+            let rows_fit = m * count <= MAX_GROUPS_YZ * 32;
+            if rows_fit && (m == 1 || *l_stride == m * ls[0]) {
+                if m == 1 {
+                    ls[0] = *l_stride;
+                }
+                m *= count;
+                b = 1;
+                (outer, inner) = ((1, 0, 0), (1, 0, 0));
+            }
+        }
+        let ls = &ls[..];
         let done = if m == 1 || n == 1 {
             self.gemv(rhs, &out, (m, n, k), lhs_l, rhs_l, ls, rs, outer, inner, b)?
         } else {
@@ -276,7 +305,11 @@ impl VulkanStorage {
             .and_then(|_| inner_dev.kernel(&format!("matmul_cm_{}", kind(self.dtype)?)))
             .zip(coopmat_shape);
         let (kernel, tile, coopmat) = match cm_kernel {
-            Some((kernel, shape)) => (kernel, coopmat_tile(shape, caps.subgroup_size, n, m), true),
+            Some((kernel, shape)) => (
+                kernel,
+                coopmat_tile(shape, caps.subgroup_size, n, m, b),
+                true,
+            ),
             None => {
                 let Some(kernel) = inner_dev.kernel(&format!("matmul_{a}")) else {
                     return Ok(false);
@@ -290,7 +323,15 @@ impl VulkanStorage {
         // A: element (row j of n, k) of the rhs; B: element (row i of m, k) of the lhs.
         let (a_rs, a_ks) = (rs[1], rs[0]);
         let (b_rs, b_ks) = (ls[0], ls[1]);
-        let specs = tile.specs(a_ks != 1 && a_rs == 1, b_ks != 1 && b_rs == 1);
+        // 16-byte loads along K where an operand is contiguous in it and every place it starts is
+        // a multiple of 16 bytes (its buffer's offset is).
+        let vec = if self.dtype == DType::F32 { 4 } else { 8 };
+        let aligned = |ks: usize, starts: &[usize]| {
+            ks == 1 && k.is_multiple_of(vec) && starts.iter().all(|s| s.is_multiple_of(vec))
+        };
+        let a_vec = aligned(a_ks, &[a_rs, rhs_l.start_offset(), outer.2, inner.2]);
+        let b_vec = aligned(b_ks, &[b_rs, lhs_l.start_offset(), outer.1, inner.1]);
+        let specs = tile.specs(a_ks != 1 && a_rs == 1, b_ks != 1 && b_rs == 1, a_vec, b_vec);
         let gx = n.div_ceil(tile.bm as usize);
         let gy = m.div_ceil(tile.bn as usize);
         if gx > caps.max_groups_x as usize || gy > MAX_GROUPS_YZ {
@@ -428,7 +469,7 @@ mod tests {
         for warp in [8, 32, 64] {
             for shape in [[16, 16, 16], [16, 16, 8], [8, 8, 8], [8, 8, 16]] {
                 for (a, b) in [(16, 16), (64, 2000), (2000, 2000)] {
-                    let t = coopmat_tile(shape, warp, a, b);
+                    let t = coopmat_tile(shape, warp, a, b, 1);
                     assert!(t.is_valid(true), "{warp} {shape:?} {a} {b}: {t:?}");
                 }
             }
