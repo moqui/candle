@@ -1388,6 +1388,17 @@ impl BackendDevice for VulkanDevice {
     }
 }
 
+/// Random values, generated on the host, in a float dtype.
+fn random_storage(values: Vec<f64>, dtype: DType, op: &str) -> Result<CpuStorage> {
+    Ok(match dtype {
+        DType::F32 => CpuStorage::F32(values.into_iter().map(|v| v as f32).collect()),
+        DType::F64 => CpuStorage::F64(values),
+        DType::F16 => CpuStorage::F16(values.into_iter().map(half::f16::from_f64).collect()),
+        DType::BF16 => CpuStorage::BF16(values.into_iter().map(half::bf16::from_f64).collect()),
+        _ => crate::bail!("{op}: unsupported dtype {dtype:?}"),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1422,15 +1433,4 @@ mod tests {
         assert!(device.synchronize().is_err());
         Ok(())
     }
-}
-
-/// Random values, generated on the host, in a float dtype.
-fn random_storage(values: Vec<f64>, dtype: DType, op: &str) -> Result<CpuStorage> {
-    Ok(match dtype {
-        DType::F32 => CpuStorage::F32(values.into_iter().map(|v| v as f32).collect()),
-        DType::F64 => CpuStorage::F64(values),
-        DType::F16 => CpuStorage::F16(values.into_iter().map(half::f16::from_f64).collect()),
-        DType::BF16 => CpuStorage::BF16(values.into_iter().map(half::bf16::from_f64).collect()),
-        _ => crate::bail!("{op}: unsupported dtype {dtype:?}"),
-    })
 }

@@ -72,7 +72,7 @@ impl VulkanStorage {
         let Some(kernel) = self.inner().kernel(&format!("{name}_{a}")) else {
             return Ok(None);
         };
-        let rows = if cols == 0 { 0 } else { n / cols };
+        let rows = n.checked_div(cols).unwrap_or(0);
         let Some(grid) = self.device.grid(rows) else {
             return Ok(None);
         };
