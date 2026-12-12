@@ -69,12 +69,20 @@ float tanh_safe(float x) {
     return tanh(clamp(x, -10.0, 10.0));
 }
 
-// x^y as Rust's powf has it, where GLSL's pow is undefined (x <= 0).
+// x^y as Rust's powf has it, where GLSL's pow is undefined (x <= 0) or left to the driver (pow is
+// exp2(y * log2(x)) on most, which gives NaN for 1^inf and inf^0).
 float powf_rust(float x, float y) {
+    // x^0 is 1 for every x, NaN included; 1^y is 1 for every y, NaN included; (-1)^(+-inf) is 1.
+    if (y == 0.0 || x == 1.0 || (x == -1.0 && isinf(y))) {
+        return 1.0;
+    }
+    if (isnan(y)) {
+        return y;
+    }
     if (x > 0.0) {
         return pow(x, y);
     }
-    bool odd_int = floor(y) == y && mod(y, 2.0) != 0.0;
+    bool odd_int = !isinf(y) && floor(y) == y && mod(y, 2.0) != 0.0;
     if (x == 0.0) {
         float r = y > 0.0 ? 0.0 : (y == 0.0 ? 1.0 : uintBitsToFloat(0x7f800000u));
         // -0 to an odd integer power keeps its sign: powf(-0.0, 3.0) is -0.0.

@@ -22,6 +22,7 @@ const NEEDS_INT16: u32 = 32;
 const NEEDS_FLOAT16: u32 = 64;
 const NEEDS_FLOAT64: u32 = 128;
 const NEEDS_SUBGROUP_BASIC: u32 = 256;
+const NEEDS_SUBGROUP_EXTENDED_TYPES: u32 = 512;
 
 /// The typed kinds: (name, the shaders' K_ constant).
 const KINDS: &[(&str, &str)] = &[
@@ -263,8 +264,17 @@ fn capabilities(spirv: &[u8]) -> Result<Vec<u32>, String> {
         if count == 0 {
             return Err(format!("a zero-length instruction at word {i}"));
         }
+        if i + count > words.len() {
+            return Err(format!(
+                "the instruction at word {i} ({count} words) runs past the module's end ({} words)",
+                words.len()
+            ));
+        }
         // OpCapability: one operand, the capability.
-        if opcode == 17 && i + 1 < words.len() {
+        if opcode == 17 {
+            if count < 2 {
+                return Err(format!("an OpCapability without its operand at word {i}"));
+            }
             caps.push(words[i + 1]);
         }
         i += count;
@@ -273,7 +283,10 @@ fn capabilities(spirv: &[u8]) -> Result<Vec<u32>, String> {
 }
 
 /// The `needs` bits for a module's capabilities. A capability not listed here stops the build, so
-/// that a shader cannot come to need a device feature the backend does not check for.
+/// that a shader cannot come to need a device feature the backend does not check for. Subgroup
+/// arithmetic on an 8-, 16- or 64-bit integer type or on f16 (GroupNonUniformArithmetic with Int8,
+/// Int16, Int64 or Float16) also needs `shaderSubgroupExtendedTypes`: the module cannot say which
+/// types its subgroup operations take, so a module with both is taken to need it.
 fn needs_of(caps: &[u32]) -> Result<u32, String> {
     let mut needs = 0;
     for &cap in caps {
@@ -290,6 +303,10 @@ fn needs_of(caps: &[u32]) -> Result<u32, String> {
             4448 => NEEDS_8BIT,              // StorageBuffer8BitAccess
             other => return Err(format!("the SPIR-V capability {other} has no device check")),
         };
+    }
+    let extended = NEEDS_INT8 | NEEDS_INT16 | NEEDS_INT64 | NEEDS_FLOAT16;
+    if needs & NEEDS_SUBGROUP_ARITHMETIC != 0 && needs & extended != 0 {
+        needs |= NEEDS_SUBGROUP_EXTENDED_TYPES;
     }
     Ok(needs)
 }

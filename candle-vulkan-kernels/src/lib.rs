@@ -26,6 +26,9 @@ pub const NEEDS_FLOAT16: u32 = 64;
 pub const NEEDS_FLOAT64: u32 = 128;
 /// The variant uses basic subgroup operations in compute shaders (`GroupNonUniform`).
 pub const NEEDS_SUBGROUP_BASIC: u32 = 256;
+/// The variant uses subgroup arithmetic and 8-, 16- or 64-bit integers or f16, so its subgroup
+/// operations may take those types (`shaderSubgroupExtendedTypes`).
+pub const NEEDS_SUBGROUP_EXTENDED_TYPES: u32 = 512;
 
 /// One compiled variant.
 #[derive(Debug)]
