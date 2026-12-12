@@ -1232,11 +1232,13 @@ pub fn attention_gated(
     pos0: usize,
     scale: f32,
 ) -> Result<Tensor> {
-    attention_gated_selected(q, cache, qg, pos0, scale, None)
+    attention_gated_selected(q, cache, qg, pos0, scale, None, 1)
 }
 
 /// [`attention_gated`] where each token sees only the positions of its row of `sel` `(T, n)` u32 (`u32::MAX` for none;
-/// each at most the token's own position), as a sparse attention's indexer picks them: QSA.
+/// each at most the token's own position), as a sparse attention's indexer picks them (QSA, [`qsa_select`]): whole
+/// blocks of `block` positions and the token's own incomplete one. On CUDA a prompt's tokens attend in groups over the
+/// union of their blocks on the tensor cores.
 pub fn attention_gated_selected(
     q: &Tensor,
     cache: &Tensor,
@@ -1244,6 +1246,7 @@ pub fn attention_gated_selected(
     pos0: usize,
     scale: f32,
     sel: Option<&Tensor>,
+    block: usize,
 ) -> Result<Tensor> {
     let (t, heads, d) = q.dims3()?;
     let (two, hk, cap, cd) = cache.dims4()?;
@@ -1284,6 +1287,7 @@ pub fn attention_gated_selected(
         pos0,
         scale,
         sel,
+        block: block.max(1),
     };
     q.contiguous()?
         .apply_op3_no_bwd(&cache.contiguous()?, &qg.contiguous()?, &op)
@@ -1299,6 +1303,153 @@ struct AttentionGated {
     scale: f32,
     /// Each token's positions `(T, n)` u32 (`u32::MAX` for none), or every position up to its own.
     sel: Option<Tensor>,
+    /// The positions' blocks (QSA's 4): a prompt's tokens attend in groups over the union of their blocks (CUDA's).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    block: usize,
+}
+
+#[cfg(feature = "cuda")]
+impl AttentionGated {
+    /// A prompt over QSA's picks on the tensor cores: qsa_group gathers each group of 8 tokens' blocks (their union,
+    /// with a mask a block of the group's tokens that picked it), then attention_gated_mma_sel runs each group's 64
+    /// query rows over them.
+    #[allow(clippy::too_many_arguments)]
+    fn grouped(
+        &self,
+        dev: &candle::CudaDevice,
+        q: &candle::cuda_backend::cudarc::driver::CudaView<'_, f32>,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+        qg: &candle::cuda_backend::cudarc::driver::CudaView<'_, f32>,
+        out: candle::cuda_backend::cudarc::driver::CudaSlice<f32>,
+        sel: &Tensor,
+        suffix: &str,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let AttentionGated {
+            t,
+            heads,
+            hk,
+            d,
+            cap,
+            pos0,
+            scale,
+            block,
+            ..
+        } = *self;
+        let group = ATTENTION_MMA_ROWS / (heads / hk);
+        let n_groups = t.div_ceil(group);
+        let (sel_storage, sel_layout) = sel.storage_and_layout();
+        let candle::Storage::Cuda(sel_cuda) = &*sel_storage else {
+            candle::bail!("attention_gated: the selection must be on the device")
+        };
+        let Some((o1, o2)) = sel_layout.contiguous_offsets() else {
+            candle::bail!("attention_gated: the selection must be contiguous")
+        };
+        let n_sel = (o2 - o1) / t.max(1);
+        let sel_view = sel_cuda.as_cuda_slice::<u32>()?.slice(o1..o2);
+        // A group's blocks: at most each token's picks and its own incomplete block, and no more than there are.
+        let blocks_total = (pos0 + t) / block + 1;
+        let max_b = (group * (n_sel.div_ceil(block) + 1)).min(blocks_total);
+        let n_words = blocks_total.div_ceil(4);
+        // SAFETY: qsa_group zeroes each group's bitmap before reading it, and writes gblocks, gmasks and gcount for
+        // every group before the attention reads them (up to gcount).
+        let bitmap = unsafe { dev.alloc::<u32>(n_groups * n_words)? };
+        let gblocks = unsafe { dev.alloc::<u32>(n_groups * max_b)? };
+        let gmasks = unsafe { dev.alloc::<u8>(n_groups * max_b)? };
+        let gcount = unsafe { dev.alloc::<u32>(n_groups)? };
+        let func = dev.get_or_load_func("qsa_group", &kernels::FUSED)?;
+        let (n_sel_i, t_i, p_i, b_i, g_i, w_i, mb_i) = (
+            n_sel as i32,
+            t as i32,
+            pos0 as i32,
+            block as i32,
+            group as i32,
+            n_words as i32,
+            max_b as i32,
+        );
+        let mut b = func.builder();
+        b.arg(&sel_view);
+        b.arg(&n_sel_i);
+        b.arg(&t_i);
+        b.arg(&p_i);
+        b.arg(&b_i);
+        b.arg(&g_i);
+        b.arg(&bitmap);
+        b.arg(&w_i);
+        b.arg(&gblocks);
+        b.arg(&gmasks);
+        b.arg(&gcount);
+        b.arg(&mb_i);
+        let cfg = LaunchConfig {
+            grid_dim: (n_groups as u32, 1, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; the rows read are the checked selection's, the buffers sized above.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+
+        let smem = (ATTENTION_MMA_ROWS * (d + 8) + 4 * 16 * (d + 8)) * 2;
+        let func = dev.get_or_load_func(
+            &format!("attention_gated_mma_sel_{suffix}_d{d}"),
+            &kernels::FUSED,
+        )?;
+        use candle::cuda_backend::cudarc::driver::sys::CUfunction_attribute;
+        func.set_attribute(
+            CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            smem as i32,
+        )
+        .w()?;
+        let Some((c1, c2)) = l2.contiguous_offsets() else {
+            candle::bail!("attention_gated: the cache must be contiguous")
+        };
+        let (h_i, hk_i, c_i) = (heads as i32, hk as i32, cap as i32);
+        let mut b = func.builder();
+        b.arg(q);
+        let (c32, c16, c8);
+        match candle::backend::BackendStorage::dtype(s2) {
+            DType::F16 => {
+                c16 = s2.as_cuda_slice::<half::f16>()?.slice(c1..c2);
+                b.arg(&c16);
+            }
+            DType::F8E4M3 => {
+                c8 = s2.as_cuda_slice::<float8::F8E4M3>()?.slice(c1..c2);
+                b.arg(&c8);
+            }
+            _ => {
+                c32 = s2.as_cuda_slice::<f32>()?.slice(c1..c2);
+                b.arg(&c32);
+            }
+        }
+        b.arg(qg);
+        b.arg(&out);
+        b.arg(&t_i);
+        b.arg(&h_i);
+        b.arg(&hk_i);
+        b.arg(&c_i);
+        b.arg(&p_i);
+        b.arg(&scale);
+        b.arg(&gblocks);
+        b.arg(&gmasks);
+        b.arg(&gcount);
+        b.arg(&mb_i);
+        b.arg(&b_i);
+        let cfg = LaunchConfig {
+            grid_dim: (n_groups as u32, hk as u32, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: smem as u32,
+        };
+        // SAFETY: ffi; positions from the group's blocks, each within the cache (a selection's positions are at most
+        // pos0 + t - 1 < cap).
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(out, dev.clone()),
+            Shape::from((t, heads * d)),
+        ))
+    }
 }
 
 impl candle::CustomOp3 for AttentionGated {
@@ -1406,7 +1557,7 @@ impl candle::CustomOp3 for AttentionGated {
         let dev = s1.device.clone();
         // A prompt on the tensor cores (sm_80 and up), where a key/value head's query heads fill its 64 rows evenly.
         let group = heads / hk;
-        let tensor_cores = self.sel.is_none()
+        let tensor_cores = (self.sel.is_none() || ATTENTION_MMA_ROWS / group <= 8)
             && t >= ATTENTION_MMA_FROM
             && ATTENTION_MMA_ROWS.is_multiple_of(group)
             && {
@@ -1427,6 +1578,14 @@ impl candle::CustomOp3 for AttentionGated {
         let out = unsafe { dev.alloc::<f32>(t * heads * d)? };
         let (t_i, h_i, hk_i, p_i) = (t as i32, heads as i32, hk as i32, pos0 as i32);
         if tensor_cores {
+            // A group's mask of its tokens is a byte: groups of 8 tokens or fewer (8 query heads a key/value head or
+            // more, as Qwen4's); others take the per-token kernel.
+            match &self.sel {
+                Some(sel) if ATTENTION_MMA_ROWS / group <= 8 => {
+                    return self.grouped(&dev, &q, s2, l2, &qg, out, sel, suffix);
+                }
+                _ => {}
+            }
             // The keys and values in f16 (2, hk, positions, d): the cache itself, or an f32 or fp8 cache's first
             // pos0 + t positions copied (zeros up to a whole number of 16-position tiles).
             let n = pos0 + t;
@@ -1552,17 +1711,584 @@ impl candle::CustomOp3 for AttentionGated {
             }
         }
         b.arg(&n_sel_i);
+        // A few tokens' blocks (a decode step: 16 for Qwen4) leave the GPU idle over many positions: each takes a run
+        // of them, about 280 blocks in all with runs of at least 64 positions, and attention_combine merges the runs.
+        let positions = if self.sel.is_some() {
+            n_sel_i as usize
+        } else {
+            pos0 + t
+        };
+        let nsplit = (280usize.div_ceil(t * heads)).min(positions / 64).max(1);
+        // SAFETY: with nsplit > 1 the kernel writes every split's row before attention_combine reads it.
+        let part = if nsplit > 1 {
+            Some(unsafe { dev.alloc::<f32>(t * heads * nsplit * (d + 2))? })
+        } else {
+            None
+        };
+        let nsplit_i = nsplit as i32;
+        b.arg(&nsplit_i);
+        match &part {
+            Some(part) => b.arg(part),
+            None => b.arg(&null),
+        };
         let cfg = LaunchConfig {
-            grid_dim: ((t * heads) as u32, 1, 1),
+            grid_dim: ((t * heads) as u32, nsplit as u32, 1),
             block_dim: (256, 1, 1),
             shared_mem_bytes: 0,
         };
         // SAFETY: ffi; sizes from the checked shapes.
         unsafe { b.launch(cfg) }.w()?;
         drop(b);
+        if let Some(part) = part {
+            let func = dev.get_or_load_func("attention_combine", &kernels::FUSED)?;
+            let (d_i, h_i2) = (d as i32, heads as i32);
+            let mut b = func.builder();
+            b.arg(&part);
+            b.arg(&qg);
+            b.arg(&out);
+            b.arg(&t_i);
+            b.arg(&h_i2);
+            b.arg(&d_i);
+            b.arg(&nsplit_i);
+            let cfg = LaunchConfig {
+                grid_dim: ((t * heads) as u32, 1, 1),
+                block_dim: (256, 1, 1),
+                shared_mem_bytes: 0,
+            };
+            // SAFETY: ffi; part holds every split's row, out (t, heads * d).
+            unsafe { b.launch(cfg) }.w()?;
+        }
         Ok((
             candle::CudaStorage::wrap_cuda_slice(out, dev),
             Shape::from((t, heads * d)),
+        ))
+    }
+}
+
+/// QSA's choice (Qwen4's sparse attention): token `t` of `scores` `(T, n)` f32 (at position `pos0 + t`) sees the
+/// `(p + 1) / block` blocks of positions that end at or before it, the first of its row's scores; it attends to the
+/// positions of its `picks` best blocks and of its own incomplete block. Gives each token's positions `(T, picks * block
+/// + block - 1)` u32 (`u32::MAX` after them; up to `picks` blocks, every position up to its own), for
+/// [`attention_gated_selected`].
+pub fn qsa_select(scores: &Tensor, pos0: usize, block: usize, picks: usize) -> Result<Tensor> {
+    let (t, n) = scores.dims2()?;
+    if scores.dtype() != DType::F32 || block == 0 || picks == 0 {
+        candle::bail!(
+            "qsa_select: scores {:?} of {:?}, block {block}, picks {picks}",
+            scores.shape(),
+            scores.dtype()
+        )
+    }
+    if t > 0 && (pos0 + t) / block > n {
+        candle::bail!(
+            "qsa_select: {n} scores a row for {} blocks",
+            (pos0 + t) / block
+        )
+    }
+    scores.contiguous()?.apply_op1_no_bwd(&QsaSelect {
+        t,
+        n,
+        pos0,
+        block,
+        picks,
+    })
+}
+
+struct QsaSelect {
+    t: usize,
+    n: usize,
+    pos0: usize,
+    block: usize,
+    picks: usize,
+}
+
+impl candle::CustomOp1 for QsaSelect {
+    fn name(&self) -> &'static str {
+        "qsa-select"
+    }
+
+    fn cpu_fwd(&self, s: &CpuStorage, l: &Layout) -> Result<(CpuStorage, Shape)> {
+        let scores = cpu(s, l, "qsa_select")?;
+        let QsaSelect {
+            t,
+            n,
+            pos0,
+            block,
+            picks,
+        } = *self;
+        let n_sel = picks * block + block - 1;
+        let mut out = vec![u32::MAX; t * n_sel];
+        for ti in 0..t {
+            let p = pos0 + ti;
+            let visible = (p + 1) / block;
+            let o = &mut out[ti * n_sel..(ti + 1) * n_sel];
+            if visible <= picks {
+                for (i, slot) in o.iter_mut().take(p + 1).enumerate() {
+                    *slot = i as u32;
+                }
+                continue;
+            }
+            let row = &scores[ti * n..ti * n + visible];
+            let mut order: Vec<u32> = (0..visible as u32).collect();
+            order.select_nth_unstable_by(picks - 1, |&a, &b| {
+                row[b as usize].total_cmp(&row[a as usize])
+            });
+            for (s, &b) in order[..picks].iter().enumerate() {
+                for m in 0..block {
+                    o[s * block + m] = b * block as u32 + m as u32;
+                }
+            }
+            for (j, slot) in o[picks * block..]
+                .iter_mut()
+                .take(p + 1 - visible * block)
+                .enumerate()
+            {
+                *slot = (visible * block + j) as u32;
+            }
+        }
+        Ok((CpuStorage::U32(out), Shape::from((t, n_sel))))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s: &candle::CudaStorage,
+        l: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let QsaSelect {
+            t,
+            n,
+            pos0,
+            block,
+            picks,
+        } = *self;
+        let n_sel = picks * block + block - 1;
+        let dev = s.device.clone();
+        let scores = gpu::view(s, l, "qsa_select")?;
+        // SAFETY: the kernel writes every element of each row.
+        let out = unsafe { dev.alloc::<u32>(t * n_sel)? };
+        let func = dev.get_or_load_func("qsa_select_f32", &kernels::FUSED)?;
+        let (ld, t_i, p_i, b_i, k_i, s_i) = (
+            n as i32,
+            t as i32,
+            pos0 as i32,
+            block as i32,
+            picks as i32,
+            n_sel as i32,
+        );
+        let mut b = func.builder();
+        b.arg(&scores);
+        b.arg(&ld);
+        b.arg(&t_i);
+        b.arg(&p_i);
+        b.arg(&b_i);
+        b.arg(&k_i);
+        b.arg(&s_i);
+        b.arg(&out);
+        let cfg = LaunchConfig {
+            grid_dim: (t.max(1) as u32, 1, 1),
+            block_dim: (512, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; each block reads its row's first (p + 1) / block scores, within the checked n.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(out, dev),
+            Shape::from((t, n_sel)),
+        ))
+    }
+}
+
+/// QSA's norm and rotation of a row on the CPU: RMS-normalized with `w`, its first `rot` values rotated in NeoX's halves
+/// to `pos` with `inv_freq`.
+fn qsa_norm_rope_cpu(
+    x: &[f32],
+    w: &[f32],
+    inv_freq: &[f32],
+    rot: usize,
+    pos: usize,
+    eps: f32,
+) -> Vec<f32> {
+    let dim = x.len();
+    let r = 1.0 / ((x.iter().map(|v| v * v).sum::<f32>() / dim as f32) + eps).sqrt();
+    let mut y: Vec<f32> = x.iter().zip(w).map(|(v, w)| v * r * w).collect();
+    let half = rot / 2;
+    for (i, f) in inv_freq.iter().enumerate().take(half) {
+        let (s, c) = (pos as f32 * f).sin_cos();
+        let (a, b) = (y[i], y[i + half]);
+        y[i] = a * c - b * s;
+        y[i + half] = a * s + b * c;
+    }
+    y
+}
+
+/// The QSA blocks `rows` `(R, dim)` completes, into `blocks` `(n, dim)` in place: block `b0 + i` is the mean of rows
+/// `i * block .. (i + 1) * block`, RMS-normalized with `k_norm` `(dim,)` and its first `2 * inv_freq.len()` values
+/// rotated to position `(b0 + i) * block`, for the `complete` blocks the rows hold.
+#[allow(clippy::too_many_arguments)]
+pub fn qsa_pool(
+    rows: &Tensor,
+    blocks: &Tensor,
+    b0: usize,
+    complete: usize,
+    block: usize,
+    k_norm: &Tensor,
+    inv_freq: &Tensor,
+    eps: f32,
+) -> Result<()> {
+    let (r, dim) = rows.dims2()?;
+    let (n, bd) = blocks.dims2()?;
+    if bd != dim || complete * block > r || b0 + complete > n || !blocks.is_contiguous() {
+        candle::bail!(
+            "qsa_pool: rows {:?} for {complete} blocks at {b0} of {:?}",
+            rows.shape(),
+            blocks.shape()
+        )
+    }
+    if complete == 0 {
+        return Ok(());
+    }
+    blocks.inplace_op2(
+        &rows.contiguous()?,
+        &QsaPool {
+            b0,
+            complete,
+            block,
+            dim,
+            k_norm: k_norm.contiguous()?,
+            inv_freq: inv_freq.contiguous()?,
+            eps,
+        },
+    )
+}
+
+struct QsaPool {
+    b0: usize,
+    complete: usize,
+    block: usize,
+    dim: usize,
+    k_norm: Tensor,
+    inv_freq: Tensor,
+    eps: f32,
+}
+
+impl candle::InplaceOp2 for QsaPool {
+    fn name(&self) -> &'static str {
+        "qsa-pool"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &mut CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        let rows = cpu(s2, l2, "qsa_pool")?;
+        let (w, inv) = (
+            self.k_norm.to_vec1::<f32>()?,
+            self.inv_freq.to_vec1::<f32>()?,
+        );
+        let (CpuStorage::F32(blocks), Some((o, _))) = (s1, l1.contiguous_offsets()) else {
+            candle::bail!("qsa_pool: the blocks must be contiguous f32")
+        };
+        let (dim, block) = (self.dim, self.block);
+        for i in 0..self.complete {
+            let mean: Vec<f32> = (0..dim)
+                .map(|d| {
+                    (0..block)
+                        .map(|m| rows[(i * block + m) * dim + d])
+                        .sum::<f32>()
+                        / block as f32
+                })
+                .collect();
+            let y = qsa_norm_rope_cpu(
+                &mean,
+                &w,
+                &inv,
+                2 * inv.len(),
+                (self.b0 + i) * block,
+                self.eps,
+            );
+            let at = o + (self.b0 + i) * dim;
+            blocks[at..at + dim].copy_from_slice(&y);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &mut candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let dev = s1.device.clone();
+        let rows = gpu::view(s2, l2, "qsa_pool")?;
+        let Some((o1, o2)) = l1.contiguous_offsets() else {
+            candle::bail!("qsa_pool: the blocks must be contiguous")
+        };
+        let mut blocks = s1.as_cuda_slice_mut::<f32>()?.slice_mut(o1..o2);
+        let (ws, wl) = self.k_norm.storage_and_layout();
+        let (fs, fl) = self.inv_freq.storage_and_layout();
+        let (candle::Storage::Cuda(wc), candle::Storage::Cuda(fc)) = (&*ws, &*fs) else {
+            candle::bail!("qsa_pool: k_norm and inv_freq must be on the device")
+        };
+        let (w, inv) = (
+            gpu::view(wc, wl, "qsa_pool")?,
+            gpu::view(fc, fl, "qsa_pool")?,
+        );
+        let func = dev.get_or_load_func("qsa_pool", &kernels::FUSED)?;
+        let rot = 2 * self.inv_freq.dim(0)?;
+        let (b0, bl, dm, rt) = (
+            self.b0 as i32,
+            self.block as i32,
+            self.dim as i32,
+            rot as i32,
+        );
+        let mut b = func.builder();
+        b.arg(&rows);
+        b.arg(&mut blocks);
+        b.arg(&b0);
+        b.arg(&bl);
+        b.arg(&w);
+        b.arg(&inv);
+        b.arg(&dm);
+        b.arg(&rt);
+        b.arg(&self.eps);
+        let cfg = LaunchConfig {
+            grid_dim: (self.complete as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: (self.dim * 4) as u32,
+        };
+        // SAFETY: ffi; the rows and blocks read and written are within the checked shapes.
+        unsafe { b.launch(cfg) }.w()?;
+        Ok(())
+    }
+}
+
+/// QSA's queries: `q` `(T, heads * dim)` each head RMS-normalized with `q_norm` `(dim,)` and its first
+/// `2 * inv_freq.len()` values rotated to its token's position `pos0 + t`; gives `(T, heads, dim)`.
+pub fn qsa_query(
+    q: &Tensor,
+    heads: usize,
+    q_norm: &Tensor,
+    inv_freq: &Tensor,
+    pos0: usize,
+    eps: f32,
+) -> Result<Tensor> {
+    let (t, width) = q.dims2()?;
+    let dim = q_norm.dims1()?;
+    if width != heads * dim {
+        candle::bail!("qsa_query: q {:?} is not {heads} heads of {dim}", q.shape())
+    }
+    let out = q.contiguous()?.apply_op1_no_bwd(&QsaQuery {
+        heads,
+        dim,
+        pos0,
+        eps,
+        q_norm: q_norm.contiguous()?,
+        inv_freq: inv_freq.contiguous()?,
+    })?;
+    out.reshape((t, heads, dim))
+}
+
+struct QsaQuery {
+    heads: usize,
+    dim: usize,
+    pos0: usize,
+    eps: f32,
+    q_norm: Tensor,
+    inv_freq: Tensor,
+}
+
+impl candle::CustomOp1 for QsaQuery {
+    fn name(&self) -> &'static str {
+        "qsa-query"
+    }
+
+    fn cpu_fwd(&self, s: &CpuStorage, l: &Layout) -> Result<(CpuStorage, Shape)> {
+        let q = cpu(s, l, "qsa_query")?;
+        let (w, inv) = (
+            self.q_norm.to_vec1::<f32>()?,
+            self.inv_freq.to_vec1::<f32>()?,
+        );
+        let mut out = Vec::with_capacity(q.len());
+        for (i, row) in q.chunks_exact(self.dim).enumerate() {
+            out.extend(qsa_norm_rope_cpu(
+                row,
+                &w,
+                &inv,
+                2 * inv.len(),
+                self.pos0 + i / self.heads,
+                self.eps,
+            ));
+        }
+        let n = out.len();
+        Ok((CpuStorage::F32(out), Shape::from(n)))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s: &candle::CudaStorage,
+        l: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let dev = s.device.clone();
+        let q = gpu::view(s, l, "qsa_query")?;
+        let n = q.len();
+        // SAFETY: the kernel writes every element.
+        let out = unsafe { dev.alloc::<f32>(n)? };
+        let (ws, wl) = self.q_norm.storage_and_layout();
+        let (fs, fl) = self.inv_freq.storage_and_layout();
+        let (candle::Storage::Cuda(wc), candle::Storage::Cuda(fc)) = (&*ws, &*fs) else {
+            candle::bail!("qsa_query: q_norm and inv_freq must be on the device")
+        };
+        let (w, inv) = (
+            gpu::view(wc, wl, "qsa_query")?,
+            gpu::view(fc, fl, "qsa_query")?,
+        );
+        let func = dev.get_or_load_func("qsa_query", &kernels::FUSED)?;
+        let rot = 2 * self.inv_freq.dim(0)?;
+        let (h, dm, rt, p) = (
+            self.heads as i32,
+            self.dim as i32,
+            rot as i32,
+            self.pos0 as i32,
+        );
+        let mut b = func.builder();
+        b.arg(&q);
+        b.arg(&out);
+        b.arg(&h);
+        b.arg(&w);
+        b.arg(&inv);
+        b.arg(&dm);
+        b.arg(&rt);
+        b.arg(&p);
+        b.arg(&self.eps);
+        let cfg = LaunchConfig {
+            grid_dim: ((n / self.dim) as u32, 1, 1),
+            block_dim: (128, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        // SAFETY: ffi; a block a row of dim.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(out, dev),
+            Shape::from(n),
+        ))
+    }
+}
+
+/// QSA's block scores for a few tokens: `q` `(T, heads, dim)` against the first `seen` rows of `blocks` `(n, dim)`,
+/// `scale * sum over heads of relu(q . block)`; gives `(T, seen)`.
+pub fn qsa_scores(q: &Tensor, blocks: &Tensor, seen: usize, scale: f32) -> Result<Tensor> {
+    let (_, heads, dim) = q.dims3()?;
+    let (n, bd) = blocks.dims2()?;
+    if bd != dim || seen > n {
+        candle::bail!(
+            "qsa_scores: q {:?} against {seen} of {:?}",
+            q.shape(),
+            blocks.shape()
+        )
+    }
+    q.contiguous()?.apply_op2_no_bwd(
+        &blocks.contiguous()?,
+        &QsaScores {
+            heads,
+            dim,
+            seen,
+            scale,
+        },
+    )
+}
+
+struct QsaScores {
+    heads: usize,
+    dim: usize,
+    seen: usize,
+    scale: f32,
+}
+
+impl candle::CustomOp2 for QsaScores {
+    fn name(&self) -> &'static str {
+        "qsa-scores"
+    }
+
+    fn cpu_fwd(
+        &self,
+        s1: &CpuStorage,
+        l1: &Layout,
+        s2: &CpuStorage,
+        l2: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        let (q, blocks) = (cpu(s1, l1, "qsa_scores")?, cpu(s2, l2, "qsa_scores")?);
+        let (heads, dim, seen) = (self.heads, self.dim, self.seen);
+        let t = q.len() / (heads * dim);
+        let mut out = vec![0f32; t * seen];
+        for ti in 0..t {
+            for j in 0..seen {
+                let k = &blocks[j * dim..(j + 1) * dim];
+                let total: f32 = (0..heads)
+                    .map(|h| {
+                        dot(&q[(ti * heads + h) * dim..(ti * heads + h + 1) * dim], k).max(0.0)
+                    })
+                    .sum();
+                out[ti * seen + j] = total * self.scale;
+            }
+        }
+        Ok((CpuStorage::F32(out), Shape::from((t, seen))))
+    }
+
+    #[cfg(feature = "cuda")]
+    fn cuda_fwd(
+        &self,
+        s1: &candle::CudaStorage,
+        l1: &Layout,
+        s2: &candle::CudaStorage,
+        l2: &Layout,
+    ) -> Result<(candle::CudaStorage, Shape)> {
+        use candle::cuda_backend::cudarc::driver::{LaunchConfig, PushKernelArg};
+        use candle::cuda_backend::{kernels, WrapErr};
+        let dev = s1.device.clone();
+        let (q, blocks) = (
+            gpu::view(s1, l1, "qsa_scores")?,
+            gpu::view(s2, l2, "qsa_scores")?,
+        );
+        let (heads, dim, seen) = (self.heads, self.dim, self.seen);
+        let t = q.len() / (heads * dim);
+        // SAFETY: the kernel writes every element.
+        let out = unsafe { dev.alloc::<f32>(t * seen)? };
+        let func = dev.get_or_load_func("qsa_scores", &kernels::FUSED)?;
+        let (h, dm, sn) = (heads as i32, dim as i32, seen as i32);
+        let mut b = func.builder();
+        b.arg(&q);
+        b.arg(&blocks);
+        b.arg(&out);
+        b.arg(&h);
+        b.arg(&dm);
+        b.arg(&sn);
+        b.arg(&self.scale);
+        let cfg = LaunchConfig {
+            grid_dim: (seen.div_ceil(256).max(1) as u32, t as u32, 1),
+            block_dim: (256, 1, 1),
+            shared_mem_bytes: (heads * dim * 4) as u32,
+        };
+        // SAFETY: ffi; a thread a block, within seen.
+        unsafe { b.launch(cfg) }.w()?;
+        drop(b);
+        Ok((
+            candle::CudaStorage::wrap_cuda_slice(out, dev),
+            Shape::from((t, seen)),
         ))
     }
 }

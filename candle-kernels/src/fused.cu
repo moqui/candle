@@ -313,9 +313,13 @@ extern "C" __global__ void kv_write_f8e4m3(__nv_fp8_e4m3 *cache, const float *k_
 // of each head) and written (T, H * D). One block of 8 warps per (token, head); each warp takes every eighth key with an
 // online softmax, and the warps are merged at the end. D is 32 * DPL; the cache's elements are C (f32, f16 or e4m3).
 // With `sel` (T, n_sel), token t sees only the positions of its row (0xffffffff for none), as QSA picks them.
+// With `nsplit` > 1 (a decode step: few blocks for many positions) block (t * H + h, s) takes the s-th of nsplit runs of
+// the positions and writes its maximum, sum and unnormalized output to `part` (a row of D + 2 a (t, h, s)), which
+// attention_combine merges.
 template <int DPL, typename C>
 __device__ void attention_gated(const float *q, const C *cache, const float *qg, float *out, int T, int H, int Hk,
-                                int cap, int pos0, float scale, const uint32_t *sel, int n_sel) {
+                                int cap, int pos0, float scale, const uint32_t *sel, int n_sel, int nsplit,
+                                float *part) {
     constexpr int D = 32 * DPL;
     constexpr int WARPS = 8;
     const int t = blockIdx.x / H;
@@ -340,7 +344,10 @@ __device__ void attention_gated(const float *q, const C *cache, const float *qg,
     }
     const uint32_t *row = sel ? sel + (size_t)t * n_sel : nullptr;
     const int n = sel ? n_sel : len;
-    for (int jj = warp; jj < n; jj += WARPS) {
+    const int run = (n + nsplit - 1) / nsplit;
+    const int lo = blockIdx.y * run;
+    const int hi = min(n, lo + run);
+    for (int jj = lo + warp; jj < hi; jj += WARPS) {
         const uint32_t j = row ? row[jj] : (uint32_t)jj;
         if (j == 0xffffffffu) {
             continue;
@@ -385,6 +392,21 @@ __device__ void attention_gated(const float *q, const C *cache, const float *qg,
     for (int w = 0; w < WARPS; ++w) {
         L += wm[w] == -INFINITY ? 0.f : wl[w] * expf(wm[w] - M);
     }
+    if (nsplit > 1) {
+        float *pr = part + (((size_t)t * H + h) * nsplit + blockIdx.y) * (D + 2);
+        if (threadIdx.x == 0) {
+            pr[0] = M;
+            pr[1] = L;
+        }
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            float o = 0.f;
+            for (int w = 0; w < WARPS; ++w) {
+                o += wm[w] == -INFINITY ? 0.f : wacc[w][d] * expf(wm[w] - M);
+            }
+            pr[2 + d] = o;
+        }
+        return;
+    }
     const float *gate = qg + ((size_t)t * H + h) * 2 * D + D;
     for (int d = threadIdx.x; d < D; d += blockDim.x) {
         float o = 0.f;
@@ -396,22 +418,49 @@ __device__ void attention_gated(const float *q, const C *cache, const float *qg,
     }
 }
 
+// The splits of attention_gated merged: a block per (token, head), its D outputs gated.
+extern "C" __global__ void attention_combine(const float *part, const float *qg, float *out, int T, int H, int D,
+                                             int nsplit) {
+    const int th = blockIdx.x;
+    const float *pr = part + (size_t)th * nsplit * (D + 2);
+    float M = -INFINITY;
+    for (int s = 0; s < nsplit; ++s) {
+        M = fmaxf(M, pr[s * (D + 2)]);
+    }
+    float L = 0.f;
+    for (int s = 0; s < nsplit; ++s) {
+        const float m = pr[s * (D + 2)];
+        L += m == -INFINITY ? 0.f : pr[s * (D + 2) + 1] * expf(m - M);
+    }
+    const float *gate = qg + (size_t)th * 2 * D + D;
+    for (int d = threadIdx.x; d < D; d += blockDim.x) {
+        float o = 0.f;
+        for (int s = 0; s < nsplit; ++s) {
+            const float m = pr[s * (D + 2)];
+            o += m == -INFINITY ? 0.f : pr[s * (D + 2) + 2 + d] * expf(m - M);
+        }
+        out[(size_t)th * D + d] = o / L / (1.f + expf(-gate[d]));
+    }
+}
+
 #define ATTN_KERNEL(DPL)                                                                                               \
     extern "C" __global__ void attention_gated_f32_d##DPL(const float *q, const float *cache, const float *qg,         \
                                                            float *out, int T, int H, int Hk, int cap, int pos0,        \
-                                                           float scale, const uint32_t *sel, int n_sel) {              \
-        attention_gated<DPL, float>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel);                        \
+                                                           float scale, const uint32_t *sel, int n_sel, int nsplit,    \
+                                                           float *part) {                                              \
+        attention_gated<DPL, float>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel, nsplit, part);          \
     }                                                                                                                  \
     extern "C" __global__ void attention_gated_f16_d##DPL(const float *q, const __half *cache, const float *qg,        \
                                                            float *out, int T, int H, int Hk, int cap, int pos0,        \
-                                                           float scale, const uint32_t *sel, int n_sel) {              \
-        attention_gated<DPL, __half>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel);                       \
+                                                           float scale, const uint32_t *sel, int n_sel, int nsplit,    \
+                                                           float *part) {                                              \
+        attention_gated<DPL, __half>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel, nsplit, part);         \
     }                                                                                                                  \
     extern "C" __global__ void attention_gated_f8e4m3_d##DPL(const float *q, const __nv_fp8_e4m3 *cache,              \
                                                               const float *qg, float *out, int T, int H, int Hk,       \
                                                               int cap, int pos0, float scale, const uint32_t *sel,     \
-                                                              int n_sel) {                                             \
-        attention_gated<DPL, __nv_fp8_e4m3>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel);                \
+                                                              int n_sel, int nsplit, float *part) {                    \
+        attention_gated<DPL, __nv_fp8_e4m3>(q, cache, qg, out, T, H, Hk, cap, pos0, scale, sel, n_sel, nsplit, part);  \
     }
 
 ATTN_KERNEL(2)
@@ -708,3 +757,508 @@ __device__ void attention_gated_mma(const float *q, const __half *kv, const floa
 ATTN_MMA_KERNEL(64)
 ATTN_MMA_KERNEL(128)
 ATTN_MMA_KERNEL(256)
+
+// QSA's choice (Qwen4's sparse attention): token t (at position pos0 + t) sees the (p + 1) / block blocks that end at
+// or before it, scored in its row of `scores` (T, ld); it attends to the positions of its `picks` best blocks and of its
+// own incomplete block, written to its row of `out` (T, n_sel = picks * block + block - 1), u32::MAX after them. Up to
+// `picks` blocks it attends to every position up to its own. A block per token: a radix select of the picks-th best
+// score (four passes of 8 bits over the scores' order-keeping bits), then the blocks above it and as many as are wanted
+// of those equal to it.
+__device__ __forceinline__ uint32_t qsa_key(float f) {
+    const uint32_t u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+
+extern "C" __global__ void qsa_select_f32(const float *scores, int ld, int T, int pos0, int block, int picks,
+                                          int n_sel, uint32_t *out) {
+    const int t = blockIdx.x;
+    if (t >= T) {
+        return;
+    }
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    const int p = pos0 + t;
+    const int visible = (p + 1) / block;
+    uint32_t *o = out + (size_t)t * n_sel;
+    for (int i = tid; i < n_sel; i += nt) {
+        o[i] = 0xffffffffu;
+    }
+    __syncthreads();
+    if (visible <= picks) {
+        for (int i = tid; i <= p; i += nt) {
+            o[i] = (uint32_t)i;
+        }
+        return;
+    }
+    const float *row = scores + (size_t)t * ld;
+    __shared__ uint32_t hist[256];
+    __shared__ uint32_t prefix, mask;
+    __shared__ int need;  // of the scores matching the prefix, how many of the best are still to take
+    if (tid == 0) {
+        prefix = 0;
+        mask = 0;
+        need = picks;
+    }
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        for (int i = tid; i < 256; i += nt) {
+            hist[i] = 0;
+        }
+        __syncthreads();
+        const uint32_t pf = prefix, mk = mask;
+        for (int i = tid; i < visible; i += nt) {
+            const uint32_t k = qsa_key(row[i]);
+            if ((k & mk) == pf) {
+                atomicAdd(&hist[(k >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int left = need;
+            for (int b = 255; b >= 0; --b) {
+                if ((int)hist[b] >= left) {
+                    prefix |= (uint32_t)b << shift;
+                    mask |= 255u << shift;
+                    need = left;
+                    break;
+                }
+                left -= hist[b];
+            }
+        }
+        __syncthreads();
+    }
+    // `prefix` is the picks-th best score's key: every block above it, and `need` of those equal to it.
+    __shared__ int n_out, n_eq;
+    if (tid == 0) {
+        n_out = 0;
+        n_eq = 0;
+    }
+    __syncthreads();
+    const uint32_t threshold = prefix;
+    const int equal_wanted = need;
+    for (int i = tid; i < visible; i += nt) {
+        const uint32_t k = qsa_key(row[i]);
+        bool take = k > threshold;
+        if (!take && k == threshold) {
+            take = atomicAdd(&n_eq, 1) < equal_wanted;
+        }
+        if (take) {
+            const int s = atomicAdd(&n_out, 1);
+            for (int m = 0; m < block; ++m) {
+                o[s * block + m] = (uint32_t)(i * block + m);
+            }
+        }
+    }
+    // The incomplete block's positions after the picks.
+    const int tail0 = visible * block;
+    for (int j = tid; tail0 + j <= p; j += nt) {
+        o[picks * block + j] = (uint32_t)(tail0 + j);
+    }
+}
+
+// QSA's picks grouped for the tensor-core attention: the `group` tokens from t0 = blockIdx.x * group attend together
+// over the union of their picks, as llama.cpp groups 8. From each token's positions (`sel`, (T, n_sel), u32::MAX for
+// none) it gives the group's blocks of positions in order (`gblocks`, a row of `max_b` per group), with each block's
+// mask of the group's tokens that attend to it (`gmasks`, bit i for token t0 + i) and their count (`gcount`). `bitmap`
+// is a scratch row of `n_words` words per group, a byte per block.
+extern "C" __global__ void qsa_group(const uint32_t *sel, int n_sel, int T, int pos0, int block, int group,
+                                     uint32_t *bitmap, int n_words, uint32_t *gblocks, uint8_t *gmasks,
+                                     uint32_t *gcount, int max_b) {
+    const int g = blockIdx.x;
+    const int t0 = g * group;
+    const int tn = min(group, T - t0);
+    const int tid = threadIdx.x;
+    const int nt = blockDim.x;
+    if (tn <= 0) {
+        return;
+    }
+    uint32_t *bm = bitmap + (size_t)g * n_words;
+    const int nb = (pos0 + t0 + tn - 1) / block + 1;  // the blocks any of the group's positions lie in
+    const int nw = (nb + 3) / 4;
+    for (int i = tid; i < nw; i += nt) {
+        bm[i] = 0;
+    }
+    __syncthreads();
+    for (int e = tid; e < tn * n_sel; e += nt) {
+        const int i = e / n_sel;
+        const uint32_t j = sel[(size_t)(t0 + i) * n_sel + e % n_sel];
+        if (j != 0xffffffffu) {
+            const uint32_t b = j / block;
+            atomicOr(&bm[b / 4], (1u << i) << ((b % 4) * 8));
+        }
+    }
+    __syncthreads();
+    // Compaction in order: a block-wide prefix count of the marked blocks, a chunk of nt blocks at a time.
+    __shared__ uint32_t warp_counts[32];
+    __shared__ uint32_t base;
+    if (tid == 0) {
+        base = 0;
+    }
+    __syncthreads();
+    const int lane = tid % 32, warp = tid / 32, nwarps = nt / 32;
+    uint32_t *gb = gblocks + (size_t)g * max_b;
+    uint8_t *gm = gmasks + (size_t)g * max_b;
+    for (int c = 0; c < nb; c += nt) {
+        const int b = c + tid;
+        const uint32_t m = b < nb ? (bm[b / 4] >> ((b % 4) * 8)) & 0xffu : 0u;
+        const uint32_t ballot = __ballot_sync(0xffffffffu, m != 0);
+        if (lane == 0) {
+            warp_counts[warp] = __popc(ballot);
+        }
+        __syncthreads();
+        uint32_t before = base;
+        for (int w = 0; w < warp; ++w) {
+            before += warp_counts[w];
+        }
+        before += __popc(ballot & ((1u << lane) - 1u));
+        if (m != 0 && before < (uint32_t)max_b) {
+            gb[before] = (uint32_t)b;
+            gm[before] = (uint8_t)m;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            for (int w = 0; w < nwarps; ++w) {
+                base += warp_counts[w];
+            }
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        gcount[g] = min(base, (uint32_t)max_b);
+    }
+}
+
+// 8 cache values from global memory as 8 halves in shared memory: the f16 cache's by cp.async (positions past the
+// group's last zero-filled), an f32 or e4m3 one's loaded and converted.
+__device__ __forceinline__ void attn_stage8(__half *dst, const __half *src, bool fill) { attn_copy16(dst, src, fill); }
+__device__ __forceinline__ void attn_stage8(__half *dst, const float *src, bool fill) {
+    uint4 out = make_uint4(0, 0, 0, 0);
+    if (fill) {
+        const float4 a = *reinterpret_cast<const float4 *>(src);
+        const float4 b = *reinterpret_cast<const float4 *>(src + 4);
+        __half2 h[4] = {__floats2half2_rn(a.x, a.y), __floats2half2_rn(a.z, a.w), __floats2half2_rn(b.x, b.y),
+                        __floats2half2_rn(b.z, b.w)};
+        out = *reinterpret_cast<uint4 *>(h);
+    }
+    *reinterpret_cast<uint4 *>(dst) = out;
+}
+__device__ __forceinline__ void attn_stage8(__half *dst, const __nv_fp8_e4m3 *src, bool fill) {
+    uint4 out = make_uint4(0, 0, 0, 0);
+    if (fill) {
+        const uint2 raw = *reinterpret_cast<const uint2 *>(src);
+        const __nv_fp8_e4m3 *v = reinterpret_cast<const __nv_fp8_e4m3 *>(&raw);
+        __half2 h[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            h[i] = __floats2half2_rn(float(v[2 * i]), float(v[2 * i + 1]));
+        }
+        out = *reinterpret_cast<uint4 *>(h);
+    }
+    *reinterpret_cast<uint4 *>(dst) = out;
+}
+
+// The tensor-core attention over a group's union of QSA picks (qsa_group): as attention_gated_mma, the 64 rows of a
+// group of 8 tokens and a key/value head, but the key tiles are 4 of the group's blocks at a time (16 positions,
+// gathered from the cache of type C), and row r sees a position when its token's bit is in the block's mask and the
+// position is at or before its own.
+template <int D, typename C>
+__device__ void attention_gated_mma_sel(const float *q, const C *kv, const float *qg, float *out, int T, int H, int Hk,
+                                        int cap, int pos0, float scale, const uint32_t *gblocks, const uint8_t *gmasks,
+                                        const uint32_t *gcount, int max_b, int block) {
+    constexpr int QS = D + 8;
+    constexpr int NT = ATTN_BK / 8;
+    constexpr int DT = D / 8;
+    extern __shared__ __align__(16) unsigned char attn_smem[];
+    __half *sq = reinterpret_cast<__half *>(attn_smem);
+    __half *sk0 = sq + ATTN_ROWS * QS;
+    __half *sv0 = sk0 + 2 * ATTN_BK * QS;
+    __shared__ int spos[2][ATTN_BK];      // each tile row's position (-1 past the group's blocks)
+    __shared__ uint8_t smask[2][ATTN_BK]; // and its mask of the group's tokens
+
+    const int G = H / Hk;
+    const int TQ = ATTN_ROWS / G;
+    const int g = gridDim.x - 1 - blockIdx.x;  // the last tokens' groups, which have the most blocks, first
+    const int t0 = g * TQ;
+    const int hk = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid / 32;
+    const int lane = tid % 32;
+    const int gq = lane / 4;
+    const int tig = lane % 4;
+    const C *keys = kv + (size_t)hk * cap * D;
+    const C *values = kv + ((size_t)Hk + hk) * cap * D;
+    const uint32_t *gb = gblocks + (size_t)g * max_b;
+    const uint8_t *gm = gmasks + (size_t)g * max_b;
+    const int n_pos = (int)gcount[g] * block;  // the union's positions, a tile of ATTN_BK at a time
+
+    auto stage = [&](int kb, int buf) {
+        __half *sk = sk0 + buf * ATTN_BK * QS;
+        __half *sv = sv0 + buf * ATTN_BK * QS;
+        if (tid < ATTN_BK) {
+            const int e = kb + tid;
+            spos[buf][tid] = e < n_pos ? (int)(gb[e / block] * block + e % block) : -1;
+            smask[buf][tid] = e < n_pos ? gm[e / block] : 0;
+        }
+        for (int i = tid; i < 2 * ATTN_BK * D / 8; i += blockDim.x) {
+            const int which = i / (ATTN_BK * D / 8);
+            const int j = i % (ATTN_BK * D / 8);
+            const int n = j / (D / 8);
+            const int d = (j % (D / 8)) * 8;
+            const int e = kb + n;
+            const bool fill = e < n_pos;
+            const size_t pos = fill ? (size_t)(gb[e / block] * block + e % block) : 0;
+            attn_stage8((which ? sv : sk) + n * QS + d, (which ? values : keys) + pos * D + d, fill);
+        }
+        attn_copy_commit();
+    };
+    stage(0, 0);
+
+    const float qscale = scale * 1.4426950408889634f;
+    for (int i = tid; i < ATTN_ROWS * D / 2; i += blockDim.x) {
+        const int r = i / (D / 2);
+        const int d = (i % (D / 2)) * 2;
+        const int t = min(t0 + r / G, T - 1);
+        const float2 v = *reinterpret_cast<const float2 *>(q + ((size_t)t * H + hk * G + r % G) * D + d);
+        *reinterpret_cast<__half2 *>(sq + r * QS + d) = __floats2half2_rn(v.x * qscale, v.y * qscale);
+    }
+
+    const int row0 = warp * 16 + gq;
+    const int tok0 = row0 / G, tok1 = (row0 + 8) / G;  // the rows' tokens in the group
+    const int lim0 = pos0 + min(t0 + tok0, T - 1);
+    const int lim1 = pos0 + min(t0 + tok1, T - 1);
+    float o[DT][4];
+#pragma unroll
+    for (int i = 0; i < DT; ++i) {
+        o[i][0] = o[i][1] = o[i][2] = o[i][3] = 0.f;
+    }
+    float m0 = -INFINITY, m1 = -INFINITY, l0 = 0.f, l1 = 0.f;
+    const int lrow = lane % 16;
+    const int lcol = (lane / 16) * 8;
+
+    for (int kb = 0, buf = 0; kb < n_pos; kb += ATTN_BK, buf ^= 1) {
+        if (kb + ATTN_BK < n_pos) {
+            stage(kb + ATTN_BK, buf ^ 1);
+            attn_copy_wait<1>();
+        } else {
+            attn_copy_wait<0>();
+        }
+        __syncthreads();
+        const __half *sk = sk0 + buf * ATTN_BK * QS;
+        const __half *sv = sv0 + buf * ATTN_BK * QS;
+
+        float sc[NT][4];
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            sc[nt][0] = sc[nt][1] = sc[nt][2] = sc[nt][3] = 0.f;
+        }
+        const __half *qa = sq + (warp * 16 + gq) * QS + 2 * tig;
+#pragma unroll 4
+        for (int kd = 0; kd < D; kd += 16) {
+            uint32_t a[4];
+            a[0] = *reinterpret_cast<const uint32_t *>(qa + kd);
+            a[1] = *reinterpret_cast<const uint32_t *>(qa + 8 * QS + kd);
+            a[2] = *reinterpret_cast<const uint32_t *>(qa + kd + 8);
+            a[3] = *reinterpret_cast<const uint32_t *>(qa + 8 * QS + kd + 8);
+#pragma unroll
+            for (int nt = 0; nt < NT; ++nt) {
+                const __half *kp = sk + (nt * 8 + gq) * QS + kd + 2 * tig;
+                attn_mma(sc[nt], a, *reinterpret_cast<const uint32_t *>(kp),
+                         *reinterpret_cast<const uint32_t *>(kp + 8));
+            }
+        }
+
+        // Each row's picks and causal limit.
+        float x0 = -INFINITY, x1 = -INFINITY;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+#pragma unroll
+            for (int c = 0; c < 2; ++c) {
+                const int n = nt * 8 + 2 * tig + c;
+                const int p = spos[buf][n];
+                const uint32_t mk = smask[buf][n];
+                if (p < 0 || p > lim0 || !((mk >> tok0) & 1u)) sc[nt][c] = -INFINITY;
+                if (p < 0 || p > lim1 || !((mk >> tok1) & 1u)) sc[nt][2 + c] = -INFINITY;
+            }
+            x0 = fmaxf(x0, fmaxf(sc[nt][0], sc[nt][1]));
+            x1 = fmaxf(x1, fmaxf(sc[nt][2], sc[nt][3]));
+        }
+        x0 = fmaxf(x0, __shfl_xor_sync(0xffffffff, x0, 1));
+        x0 = fmaxf(x0, __shfl_xor_sync(0xffffffff, x0, 2));
+        x1 = fmaxf(x1, __shfl_xor_sync(0xffffffff, x1, 1));
+        x1 = fmaxf(x1, __shfl_xor_sync(0xffffffff, x1, 2));
+        const float n0 = fmaxf(m0, x0), n1 = fmaxf(m1, x1);
+        const float a0 = n0 == -INFINITY ? 1.f : exp2f(m0 - n0);
+        const float a1 = n1 == -INFINITY ? 1.f : exp2f(m1 - n1);
+        m0 = n0;
+        m1 = n1;
+        uint32_t pa[ATTN_BK / 16][4];
+        float r0 = 0.f, r1 = 0.f;
+#pragma unroll
+        for (int nt = 0; nt < NT; ++nt) {
+            const float p0 = n0 == -INFINITY ? 0.f : exp2f(sc[nt][0] - n0);
+            const float p1 = n0 == -INFINITY ? 0.f : exp2f(sc[nt][1] - n0);
+            const float p2 = n1 == -INFINITY ? 0.f : exp2f(sc[nt][2] - n1);
+            const float p3 = n1 == -INFINITY ? 0.f : exp2f(sc[nt][3] - n1);
+            r0 += p0 + p1;
+            r1 += p2 + p3;
+            pa[nt / 2][(nt % 2) * 2] = attn_pack(p0, p1);
+            pa[nt / 2][(nt % 2) * 2 + 1] = attn_pack(p2, p3);
+        }
+        l0 = l0 * a0 + r0;
+        l1 = l1 * a1 + r1;
+#pragma unroll
+        for (int i = 0; i < DT; ++i) {
+            o[i][0] *= a0;
+            o[i][1] *= a0;
+            o[i][2] *= a1;
+            o[i][3] *= a1;
+        }
+#pragma unroll
+        for (int ks = 0; ks < ATTN_BK / 16; ++ks) {
+#pragma unroll
+            for (int i = 0; i < DT; i += 2) {
+                uint32_t b[4];
+                attn_ldmatrix_t(b, sv + (ks * 16 + lrow) * QS + i * 8 + lcol);
+                attn_mma(o[i], pa[ks], b[0], b[1]);
+                attn_mma(o[i + 1], pa[ks], b[2], b[3]);
+            }
+        }
+        __syncthreads();
+    }
+
+    l0 += __shfl_xor_sync(0xffffffff, l0, 1);
+    l0 += __shfl_xor_sync(0xffffffff, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 1);
+    l1 += __shfl_xor_sync(0xffffffff, l1, 2);
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = row0 + half * 8;
+        const int t = t0 + r / G;
+        if (t >= T) {
+            continue;
+        }
+        const int h = hk * G + r % G;
+        const float inv = 1.f / (half ? l1 : l0);
+        const float *gate = qg + ((size_t)t * H + h) * 2 * D + D;
+        float *dst = out + ((size_t)t * H + h) * D;
+#pragma unroll
+        for (int i = 0; i < DT; ++i) {
+            const int d = i * 8 + 2 * tig;
+            const float2 gv = *reinterpret_cast<const float2 *>(gate + d);
+            float2 v;
+            v.x = o[i][half * 2] * inv / (1.f + expf(-gv.x));
+            v.y = o[i][half * 2 + 1] * inv / (1.f + expf(-gv.y));
+            *reinterpret_cast<float2 *>(dst + d) = v;
+        }
+    }
+}
+
+#define ATTN_MMA_SEL_KERNEL(D, NAME, C)                                                                                \
+    extern "C" __global__ void __launch_bounds__(128) attention_gated_mma_sel_##NAME##_d##D(                           \
+        const float *q, const C *kv, const float *qg, float *out, int T, int H, int Hk, int cap, int pos0,             \
+        float scale, const uint32_t *gblocks, const uint8_t *gmasks, const uint32_t *gcount, int max_b, int block) {   \
+        attention_gated_mma_sel<D, C>(q, kv, qg, out, T, H, Hk, cap, pos0, scale, gblocks, gmasks, gcount, max_b,      \
+                                      block);                                                                          \
+    }
+
+ATTN_MMA_SEL_KERNEL(64, f16, __half)
+ATTN_MMA_SEL_KERNEL(128, f16, __half)
+ATTN_MMA_SEL_KERNEL(256, f16, __half)
+ATTN_MMA_SEL_KERNEL(256, f32, float)
+ATTN_MMA_SEL_KERNEL(256, f8e4m3, __nv_fp8_e4m3)
+ATTN_MMA_SEL_KERNEL(128, f32, float)
+ATTN_MMA_SEL_KERNEL(64, f32, float)
+ATTN_MMA_SEL_KERNEL(128, f8e4m3, __nv_fp8_e4m3)
+ATTN_MMA_SEL_KERNEL(64, f8e4m3, __nv_fp8_e4m3)
+
+// QSA's indexer, fused (Qwen4). A row's first `rot` values are rotated in NeoX's halves at position `pos` with
+// inv_freq (rot / 2), after an RMS norm with weight `w` over `dim`; a block's thread per value.
+__device__ void qsa_norm_rope(const float *x, float *y, const float *w, const float *inv_freq, int dim, int rot,
+                              int pos, float eps, float *red) {
+    const int tid = threadIdx.x;
+    float ss = 0.f;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        ss += x[i] * x[i];
+    }
+    for (int o = 16; o > 0; o >>= 1) {
+        ss += __shfl_xor_sync(0xffffffff, ss, o);
+    }
+    if (tid % 32 == 0) {
+        red[tid / 32] = ss;
+    }
+    __syncthreads();
+    float total = 0.f;
+    for (int i = 0; i < (int)(blockDim.x + 31) / 32; ++i) {
+        total += red[i];
+    }
+    const float r = rsqrtf(total / dim + eps);
+    const int half = rot / 2;
+    for (int i = tid; i < dim; i += blockDim.x) {
+        const float v = x[i] * r * w[i];
+        if (i < rot) {
+            const int j = i < half ? i : i - half;
+            const float a = pos * inv_freq[j];
+            const float c = cosf(a), s = sinf(a);
+            const int pair = i < half ? i + half : i - half;
+            const float u = x[pair] * r * w[pair];
+            y[i] = i < half ? v * c - u * s : u * s + v * c;
+        } else {
+            y[i] = v;
+        }
+    }
+    __syncthreads();  // red is read by every thread before the next call writes it
+}
+
+// The blocks `rows` completes: block b0 + i is the mean of rows i * block .. (i + 1) * block of `rows` (R, dim), normed
+// and rotated to position (b0 + i) * block, written to row b0 + i of `blocks`. A CUDA block a completed block.
+extern "C" __global__ void qsa_pool(const float *rows, float *blocks, int b0, int block, const float *k_norm,
+                                    const float *inv_freq, int dim, int rot, float eps) {
+    extern __shared__ float qsa_buf[];  // dim
+    __shared__ float red[32];
+    const int i = blockIdx.x;
+    for (int d = threadIdx.x; d < dim; d += blockDim.x) {
+        float s = 0.f;
+        for (int m = 0; m < block; ++m) {
+            s += rows[(size_t)(i * block + m) * dim + d];
+        }
+        qsa_buf[d] = s / block;
+    }
+    __syncthreads();
+    qsa_norm_rope(qsa_buf, blocks + (size_t)(b0 + i) * dim, k_norm, inv_freq, dim, rot, (b0 + i) * block, eps, red);
+}
+
+// Each token's query heads (T, heads * dim) normed and rotated to its position pos0 + t: a CUDA block a (token, head).
+extern "C" __global__ void qsa_query(const float *q, float *out, int heads, const float *q_norm,
+                                     const float *inv_freq, int dim, int rot, int pos0, float eps) {
+    __shared__ float red[32];
+    const int th = blockIdx.x;
+    qsa_norm_rope(q + (size_t)th * dim, out + (size_t)th * dim, q_norm, inv_freq, dim, rot, pos0 + th / heads, eps,
+                  red);
+}
+
+// A few tokens' block scores: score[t][j] = scale * sum over heads of relu(q[t][h] . blocks[j]), for the first `seen`
+// blocks; a CUDA block a token and 256 blocks, a thread a block.
+extern "C" __global__ void qsa_scores(const float *q, const float *blocks, float *scores, int heads, int dim,
+                                      int seen, float scale) {
+    extern __shared__ float qsa_q[];  // heads * dim
+    const int t = blockIdx.y;
+    for (int i = threadIdx.x; i < heads * dim; i += blockDim.x) {
+        qsa_q[i] = q[(size_t)t * heads * dim + i];
+    }
+    __syncthreads();
+    const int j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= seen) {
+        return;
+    }
+    const float4 *k = reinterpret_cast<const float4 *>(blocks + (size_t)j * dim);
+    float total = 0.f;
+    for (int h = 0; h < heads; ++h) {
+        const float4 *qh = reinterpret_cast<const float4 *>(qsa_q + h * dim);
+        float dot = 0.f;
+        for (int i = 0; i < dim / 4; ++i) {
+            const float4 a = qh[i], b = k[i];
+            dot += a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+        }
+        total += fmaxf(dot, 0.f);
+    }
+    scores[(size_t)t * seen + j] = total * scale;
+}

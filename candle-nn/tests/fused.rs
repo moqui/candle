@@ -136,6 +136,19 @@ fn attention(device: &Device) -> Result<()> {
             // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
             attention_of(device, t, 16, 2, 256, 64, 5, 16, dtype, tolerance)?;
         }
+        // A decode step over many positions: CUDA splits them over blocks and merges the runs (15 here).
+        attention_of(
+            device,
+            1,
+            16,
+            2,
+            256,
+            64,
+            1000,
+            1024,
+            dtype,
+            tolerance.max(1e-3),
+        )?;
         // Prompts long enough for CUDA's tensor-core kernel (f16 products): several of its tiles of keys and of tokens,
         // ending part way through each, after a cache with earlier positions and with room past the prompt.
         attention_of(
@@ -283,45 +296,62 @@ fn attention_of(
         }
     }
     let sel = Tensor::from_vec(rows, (t, n), device)?;
-    let got_sel =
-        candle_nn::fused::attention_gated_selected(&q, &cache, &qg, pos0, scale, Some(&sel))?;
-    let mut want_sel = Vec::new();
-    for ti in 0..t {
-        let picks: Vec<u32> = (0..=pos0 + ti)
-            .filter(|&j| keep(ti, j))
-            .map(|j| j as u32)
-            .collect();
-        let picks = Tensor::new(picks.as_slice(), device)?;
-        for head in 0..h {
-            let kvh = head / (h / hk);
-            let qr = q.get(ti)?.get(head)?;
-            let keys = all_k
-                .narrow(1, kvh, 1)?
-                .squeeze(1)?
-                .contiguous()?
-                .index_select(&picks, 0)?;
-            let vals = all_v
-                .narrow(1, kvh, 1)?
-                .squeeze(1)?
-                .contiguous()?
-                .index_select(&picks, 0)?;
-            let s = (keys.matmul(&qr.unsqueeze(1)?)?.squeeze(1)? * scale as f64)?;
-            let p = candle_nn::ops::softmax_last_dim(&s.unsqueeze(0)?)?;
-            let o = p.matmul(&vals)?.squeeze(0)?;
-            let g = qg.get(ti)?.narrow(0, head * 2 * d + d, d)?;
-            want_sel.push((o * candle_nn::ops::sigmoid(&g)?)?);
+    // Each token's positions as listed, against the softmax over those alone.
+    let check = |sel: &Tensor, block: usize, what: &str| -> Result<()> {
+        let got = candle_nn::fused::attention_gated_selected(
+            &q,
+            &cache,
+            &qg,
+            pos0,
+            scale,
+            Some(sel),
+            block,
+        )?;
+        let lists = sel.to_vec2::<u32>()?;
+        let mut want = Vec::new();
+        for (ti, list) in lists.iter().enumerate() {
+            let picks: Vec<u32> = list.iter().cloned().filter(|&j| j != u32::MAX).collect();
+            let picks = Tensor::new(picks.as_slice(), device)?;
+            for head in 0..h {
+                let kvh = head / (h / hk);
+                let qr = q.get(ti)?.get(head)?;
+                let keys = all_k
+                    .narrow(1, kvh, 1)?
+                    .squeeze(1)?
+                    .contiguous()?
+                    .index_select(&picks, 0)?;
+                let vals = all_v
+                    .narrow(1, kvh, 1)?
+                    .squeeze(1)?
+                    .contiguous()?
+                    .index_select(&picks, 0)?;
+                let s = (keys.matmul(&qr.unsqueeze(1)?)?.squeeze(1)? * scale as f64)?;
+                let p = candle_nn::ops::softmax_last_dim(&s.unsqueeze(0)?)?;
+                let o = p.matmul(&vals)?.squeeze(0)?;
+                let g = qg.get(ti)?.narrow(0, head * 2 * d + d, d)?;
+                want.push((o * candle_nn::ops::sigmoid(&g)?)?);
+            }
         }
+        let want = Tensor::stack(&want, 0)?.reshape((t, h * d))?;
+        let diff = (&got - &want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        assert!(
+            diff < tolerance,
+            "attention_gated_selected ({what}), {t} tokens of {h} heads of {d}, a cache of {dtype:?}: {diff}"
+        );
+        Ok(())
+    };
+    check(&sel, 1, "every third position left out")?;
+    // QSA's own lists: 4 best blocks of 4 by random scores, and each token's incomplete block.
+    let blocks = (pos0 + t) / 4 + 1;
+    if (pos0 + t) / 4 > 4 {
+        let scores = Tensor::rand(0f32, 1.0, (t, blocks), device)?;
+        let sel = candle_nn::fused::qsa_select(&scores, pos0, 4, 4)?;
+        check(&sel, 4, "QSA's picks")?;
     }
-    let want_sel = Tensor::stack(&want_sel, 0)?.reshape((t, h * d))?;
-    let diff_sel = (&got_sel - &want_sel)?
-        .abs()?
-        .flatten_all()?
-        .max(0)?
-        .to_scalar::<f32>()?;
-    assert!(
-        diff_sel < tolerance,
-        "attention_gated_selected, {t} tokens of {h} heads of {d}, a cache of {dtype:?}: {diff_sel}"
-    );
     assert!(
         diff < tolerance,
         "attention_gated, {t} tokens of {h} heads of {d}, a cache of {dtype:?}: {diff}"
@@ -375,5 +405,126 @@ fn attention_cuda_time() -> Result<()> {
         "attention_gated, {t} tokens after {pos0}, a cache of {dtype:?}: {:.3} ms",
         started.elapsed().as_secs_f64() * 1e3 / 50.0
     );
+    Ok(())
+}
+
+/// QSA's choice against a sort: each token's best blocks' positions and its tail, every position while it sees few
+/// blocks; ties broken any way.
+fn qsa_select_on(device: &Device) -> Result<()> {
+    let (block, picks) = (4usize, 64usize);
+    for (pos0, t, n) in [(0usize, 300usize, 80usize), (700, 37, 200), (5000, 3, 1300)] {
+        let scores = Tensor::rand(0f32, 1.0, (t, n), device)?;
+        // A few ties at the threshold's neighbourhood.
+        let scores = (scores * 64.0)?.round()?;
+        let got = candle_nn::fused::qsa_select(&scores, pos0, block, picks)?.to_vec2::<u32>()?;
+        let s = scores.to_vec2::<f32>()?;
+        for ti in 0..t {
+            let p = pos0 + ti;
+            let visible = (p + 1) / block;
+            let mut row: Vec<u32> = got[ti].iter().cloned().filter(|&j| j != u32::MAX).collect();
+            row.sort();
+            if visible <= picks {
+                assert_eq!(row, (0..=p as u32).collect::<Vec<_>>(), "token {ti} at {p}");
+                continue;
+            }
+            // The picked blocks: every member, none past the visible, their scores none below any left out.
+            let picked: std::collections::BTreeSet<usize> = row
+                .iter()
+                .filter(|&&j| (j as usize) < visible * block)
+                .map(|&j| j as usize / block)
+                .collect();
+            assert_eq!(picked.len(), picks, "token {ti}");
+            assert_eq!(
+                row.len(),
+                picks * block + (p + 1 - visible * block),
+                "token {ti}"
+            );
+            let worst_in = picked.iter().map(|&b| s[ti][b]).fold(f32::MAX, f32::min);
+            let best_out = (0..visible)
+                .filter(|b| !picked.contains(b))
+                .map(|b| s[ti][b])
+                .fold(f32::MIN, f32::max);
+            assert!(
+                worst_in >= best_out,
+                "token {ti}: picked {worst_in} under {best_out}"
+            );
+            let tail: Vec<u32> = row
+                .iter()
+                .cloned()
+                .filter(|&j| j as usize >= visible * block)
+                .collect();
+            assert_eq!(
+                tail,
+                (visible * block..=p).map(|j| j as u32).collect::<Vec<_>>()
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn qsa_select_cpu() -> Result<()> {
+    qsa_select_on(&Device::Cpu)
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+fn qsa_select_cuda() -> Result<()> {
+    qsa_select_on(&Device::new_cuda(0)?)
+}
+
+/// QSA's fused indexer operations on CUDA against the CPU's (whose formulas Qwen4's indexer tests check): blocks pooled
+/// into the keys in place, queries normed and rotated, a few tokens' scores.
+#[cfg(feature = "cuda")]
+#[test]
+fn qsa_indexer_ops_cuda() -> Result<()> {
+    let (gpu, cpu) = (&Device::new_cuda(0)?, &Device::Cpu);
+    let (dim, heads, rot, block) = (128usize, 4usize, 64usize, 4usize);
+    let inv: Vec<f32> = (0..rot / 2)
+        .map(|i| (1.0 / 10_000_000f64.powf((2 * i) as f64 / rot as f64)) as f32)
+        .collect();
+    let inv = Tensor::from_vec(inv, rot / 2, cpu)?;
+    let w = Tensor::randn(1f32, 0.2, dim, cpu)?;
+    let rows = Tensor::randn(0f32, 1.0, (3 + 4 * 5, dim), cpu)?;
+    let diff = |a: &Tensor, b: &Tensor| -> Result<f32> {
+        (a.to_device(cpu)? - b)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()
+    };
+    // Five blocks completed at block 1000 (positions 4000..), the rows' first 20.
+    let (bg, bc) = (
+        Tensor::zeros((1100, dim), DType::F32, gpu)?,
+        Tensor::zeros((1100, dim), DType::F32, cpu)?,
+    );
+    candle_nn::fused::qsa_pool(
+        &rows.to_device(gpu)?,
+        &bg,
+        1000,
+        5,
+        block,
+        &w.to_device(gpu)?,
+        &inv.to_device(gpu)?,
+        1e-6,
+    )?;
+    candle_nn::fused::qsa_pool(&rows, &bc, 1000, 5, block, &w, &inv, 1e-6)?;
+    assert!(diff(&bg, &bc)? < 1e-4, "qsa_pool: {}", diff(&bg, &bc)?);
+    let q = Tensor::randn(0f32, 1.0, (3, heads * dim), cpu)?;
+    let qg = candle_nn::fused::qsa_query(
+        &q.to_device(gpu)?,
+        heads,
+        &w.to_device(gpu)?,
+        &inv.to_device(gpu)?,
+        4321,
+        1e-6,
+    )?;
+    let qc = candle_nn::fused::qsa_query(&q, heads, &w, &inv, 4321, 1e-6)?;
+    assert!(diff(&qg, &qc)? < 1e-4, "qsa_query: {}", diff(&qg, &qc)?);
+    let blocks = Tensor::randn(0f32, 1.0, (1100, dim), cpu)?;
+    let sg =
+        candle_nn::fused::qsa_scores(&qc.to_device(gpu)?, &blocks.to_device(gpu)?, 1081, 0.088)?;
+    let sc = candle_nn::fused::qsa_scores(&qc, &blocks, 1081, 0.088)?;
+    assert!(diff(&sg, &sc)? < 1e-3, "qsa_scores: {}", diff(&sg, &sc)?);
     Ok(())
 }
