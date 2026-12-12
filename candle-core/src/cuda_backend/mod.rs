@@ -1318,6 +1318,15 @@ impl CudaStorage {
     }
 
     pub fn transfer_to_device(&self, dst: &CudaDevice) -> Result<Self> {
+        // Between two GPUs, through the host. cudarc's copy there is a peer copy, which a pair of cards without peer
+        // access (two GeForce cards) has the driver stage through the host: it was found not to be ordered on the
+        // destination's stream for a copy of some megabytes (the next kernels there read the buffer's earlier
+        // contents), nor to keep the source's buffer from being freed and reused before it had been read.
+        if !self.device.same_device(dst) {
+            use crate::backend::BackendDevice;
+            let host = self.to_cpu_storage()?;
+            return dst.storage_from_cpu_storage(&host);
+        }
         let dst_stream = dst.cuda_stream();
         let storage_slice = match self.dtype() {
             DType::U8 => {
@@ -1598,7 +1607,12 @@ impl BackendStorage for CudaStorage {
         };
         let inp = &inp;
 
-        let kernel_name = format!("cast_{}_{}", self.dtype().as_str(), dtype.as_str());
+        // cast.cu spells e4m3 `f8_e4m3` where DType::as_str gives `f8e4m3`.
+        let cast_name = |d: DType| match d {
+            DType::F8E4M3 => "f8_e4m3",
+            d => d.as_str(),
+        };
+        let kernel_name = format!("cast_{}_{}", cast_name(self.dtype()), cast_name(dtype));
         let func = dev.get_or_load_func(&kernel_name, &kernels::CAST)?;
         let slice = match dtype {
             DType::U8 => {
@@ -2519,7 +2533,7 @@ impl BackendStorage for CudaStorage {
                 if src_l.is_contiguous() {
                     dev.memcpy_dtod(&src, &mut dst)?
                 } else {
-                    let func = dev.get_or_load_func("ucopy_f8e4m3", &kernels::UNARY)?;
+                    let func = dev.get_or_load_func("ucopy_f8_e4m3", &kernels::UNARY)?;
                     let mut builder = func.builder();
                     barg!(builder, el_count);
                     barg!(builder, dims.len());

@@ -398,3 +398,161 @@ pub fn try_fwd(
         Ok(Some((cast_storage, out_shape.into())))
     }
 }
+
+fn mmq_moe_launcher(dtype: GgmlDType) -> Option<MmqMoeLauncher> {
+    use candle_kernels::ffi;
+    let f: MmqMoeLauncher = match dtype {
+        GgmlDType::Q4_0 => ffi::launch_mmq_gguf_moe_q4_0,
+        GgmlDType::Q4_1 => ffi::launch_mmq_gguf_moe_q4_1,
+        GgmlDType::Q5_0 => ffi::launch_mmq_gguf_moe_q5_0,
+        GgmlDType::Q5_1 => ffi::launch_mmq_gguf_moe_q5_1,
+        GgmlDType::Q8_0 => ffi::launch_mmq_gguf_moe_q8_0,
+        GgmlDType::Q2K => ffi::launch_mmq_gguf_moe_q2_k,
+        GgmlDType::Q3K => ffi::launch_mmq_gguf_moe_q3_k,
+        GgmlDType::Q4K => ffi::launch_mmq_gguf_moe_q4_k,
+        GgmlDType::Q5K => ffi::launch_mmq_gguf_moe_q5_k,
+        GgmlDType::Q6K => ffi::launch_mmq_gguf_moe_q6_k,
+        _ => return None,
+    };
+    Some(f)
+}
+
+type MmqMoeLauncher = unsafe extern "C" fn(
+    x: *const std::ffi::c_void,
+    y: *const std::ffi::c_void,
+    ids_dst: *const i32,
+    tiles: *const std::ffi::c_void,
+    ntiles: i64,
+    dst: *mut std::ffi::c_void,
+    ncols_x: i64,
+    nrows_x: i64,
+    stride_row_x: i64,
+    ncols_y: i64,
+    stride_col_dst: i64,
+    stride_channel_x: i64,
+    mmq_x: i64,
+    cc: i32,
+    warp_size: i32,
+    stream: *mut std::ffi::c_void,
+);
+
+/// Whether [`moe_fwd`] has a kernel for experts of `dtype`.
+pub fn moe_supports(dtype: GgmlDType) -> bool {
+    supports(dtype)
+}
+
+/// A mixture of experts' product by MMQ, llama.cpp's int8 tensor-core GEMM for a prompt's experts (its
+/// `mul_mat_id`): `qstorage` is `(n_experts, n, k)`, `x` f32 rows `(rows, k)` (contiguous). The `ids_src1.len()`
+/// (token, choice) pairs are given in expert order: pair `j` reads input row `ids_src1[j]` and writes output row
+/// `ids_dst[j]`, and expert `e`'s pairs are `expert_bounds[e]..expert_bounds[e + 1]`, at most `ncols_max` of them.
+/// Returns the output `(out_rows, n)` f32, every row written by one pair. It runs over the list of column tiles that
+/// hold pairs (as llama.cpp's later MMQ schedules `mul_mat_id`), a block per (tile, row tile), with no stream-k.
+#[allow(clippy::too_many_arguments)]
+pub fn moe_fwd(
+    qstorage: &QCudaStorage,
+    (n_experts, n, k): (usize, usize, usize),
+    x: &CudaStorage,
+    x_l: &crate::Layout,
+    ids_src1: &[i32],
+    ids_dst: &[i32],
+    expert_bounds: &[i32],
+    ncols_max: usize,
+    out_rows: usize,
+) -> Result<CudaStorage> {
+    let w_dtype = qstorage.dtype();
+    let Some(launcher) = mmq_moe_launcher(w_dtype) else {
+        crate::bail!("moe mmq: no kernel for {w_dtype:?}")
+    };
+    let qk = qk_for(w_dtype);
+    if k % qk != 0 || expert_bounds.len() != n_experts + 1 || ids_src1.len() != ids_dst.len() {
+        crate::bail!("moe mmq: k {k} or the index arrays do not fit")
+    }
+    let (Some((o1, o2)), DType::F32) = (x_l.contiguous_offsets(), x.dtype()) else {
+        crate::bail!("moe mmq: the input must be contiguous f32")
+    };
+    if (o2 - o1) % k != 0 {
+        crate::bail!("moe mmq: the input is not rows of {k}")
+    }
+    let pairs = ids_src1.len();
+    let dev = qstorage.device();
+    let stream = dev.cuda_stream();
+    let stream_ptr = stream.cu_stream() as *mut std::ffi::c_void;
+    let x_slice = x.as_cuda_slice::<f32>()?.slice(o1..o2);
+    let x_ptr = x_slice.device_ptr(&stream).0 as *const std::ffi::c_void;
+
+    // The index arrays (the kernel reads ids_dst only within a tile's pairs).
+    let ids_src1 = dev.clone_htod(ids_src1)?;
+    let ids_dst = dev.clone_htod(ids_dst)?;
+    // The column tiles that hold rows, each expert's in order: (expert, first pair, end, 0).
+    // Their width: twice the mean rows an expert, a multiple of 16 from 16 to 64 (32 for Qwen4's 512-token chunks, 8
+    // of 256 experts: a 512-token prompt over two GPUs 3,500 at 16, 3,660 at 32, 3,600-3,620 at 48 and 64).
+    let mmq_x = (2 * pairs / n_experts.max(1)).div_ceil(16).clamp(1, 4) * 16;
+    let mut tiles: Vec<i32> = Vec::with_capacity(4 * (pairs / mmq_x + n_experts));
+    for (e, w) in expert_bounds.windows(2).enumerate() {
+        let (lo, hi) = (w[0], w[1]);
+        let mut c = lo;
+        while c < hi {
+            tiles.extend_from_slice(&[e as i32, c, hi.min(c + mmq_x as i32), 0]);
+            c += mmq_x as i32;
+        }
+    }
+    let ntiles = tiles.len() / 4;
+    if ntiles == 0 || ncols_max == 0 {
+        let out = dev.alloc_zeros::<f32>(out_rows * n)?;
+        return Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()));
+    }
+    let tiles = dev.clone_htod(&tiles)?;
+
+    let k_padded = pad(pad(k, MATRIX_ROW_PADDING), 4 * QK8_1);
+    let blocks_per_row = k_padded / (4 * QK8_1);
+    // The gathered rows in a buffer of the call's own (freed after the kernels on the stream): the shared workspace's
+    // lock ends with the call, before the kernels read it, which another stream on the device could race.
+    // SAFETY: the quantizer writes every gathered row before the kernel reads them; the padding is never summed.
+    let scratch = unsafe { dev.alloc::<u8>((pairs + 128) * blocks_per_row * BLOCK_Q8_1_MMQ_SIZE)? };
+    let scratch_ptr = scratch.device_ptr(&stream).0 as *mut std::ffi::c_void;
+    let di = get_device_info(dev);
+
+    let weight_ptr = qstorage.device_ptr()? as *const std::ffi::c_void;
+    // SAFETY: every row of the output is written by the one pair that maps to it.
+    let out = unsafe { dev.alloc::<f32>(out_rows * n)? };
+    let out_ptr = out.device_ptr(&stream).0 as *mut std::ffi::c_void;
+    // SAFETY: ffi; the sizes are checked above, the workspaces hold the gathered rows and a tile's padding, and the
+    // index arrays outlive the launches (freed after them on the stream).
+    unsafe {
+        let quantize = quantize_launcher(ds_layout_for(w_dtype));
+        quantize(
+            x_ptr,
+            ids_src1.device_ptr(&stream).0 as *const i32,
+            scratch_ptr,
+            0,
+            k as i64,
+            k as i64,
+            0,
+            0,
+            k_padded as i64,
+            pairs as i64,
+            1,
+            1,
+            stream_ptr,
+        );
+        launcher(
+            weight_ptr,
+            scratch_ptr as *const std::ffi::c_void,
+            ids_dst.device_ptr(&stream).0 as *const i32,
+            tiles.device_ptr(&stream).0 as *const std::ffi::c_void,
+            ntiles as i64,
+            out_ptr,
+            k as i64,
+            n as i64,
+            (k / qk) as i64,
+            pairs as i64,
+            n as i64,
+            (n * k / qk) as i64,
+            mmq_x as i64,
+            di.cc,
+            di.warp_size,
+            stream_ptr,
+        );
+    }
+    Ok(CudaStorage::wrap_cuda_slice(out, dev.clone()))
+}

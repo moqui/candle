@@ -2285,3 +2285,55 @@ fn allocates_twice_when_transferring_to_same_device() -> Result<()> {
     assert_ne!(id1, id2);
     Ok(())
 }
+
+/// A tensor moved from one GPU to another arrives whole before the destination's next kernels read it: rounds of a few
+/// megabytes, each read by a kernel on the destination straight away (cudarc's peer copy between two cards without
+/// peer access was not ordered on the destination's stream: from the second round a kernel read the previous round's
+/// buffer). Skipped without a second GPU.
+#[cfg(feature = "cuda")]
+#[test]
+fn tensor_moved_between_gpus_arrives_before_it_is_read() -> Result<()> {
+    let (Ok(a), Ok(b)) = (Device::new_cuda(0), Device::new_cuda(1)) else {
+        return Ok(());
+    };
+    // As a mixture of experts on a second GPU moves a layer's input and routes: a few columns joined to a prompt's rows
+    // on the first GPU, moved, the columns read back out on the second at once, work there and its result moved back;
+    // the moved buffers dropped each round, so the next round's land where the last one's were.
+    let r = Tensor::randn(0f32, 1.0, (256, 2048), &a)?;
+    let wb = Tensor::randn(0f32, 1.0, (2048, 2048), &b)?;
+    for round in 0..20 {
+        let x = Tensor::randn(0f32, 1.0, (512, 2048), &a)?;
+        let cols = x.matmul(&r.t()?)?.narrow(1, 0, 8)?;
+        let keep = cols.contiguous()?;
+        let there = Tensor::cat(&[&x, &cols], 1)?.to_device(&b)?;
+        let got = there.narrow(1, 2048, 8)?.contiguous()?;
+        let y = there.narrow(1, 0, 2048)?.contiguous()?.matmul(&wb)?;
+        let back = y.to_device(&a)?;
+        let (got, want) = (
+            got.flatten_all()?.to_vec1::<f32>()?,
+            keep.flatten_all()?.to_vec1::<f32>()?,
+        );
+        drop(back);
+        assert_eq!(got, want, "round {round}");
+    }
+    Ok(())
+}
+
+/// A strided fp8 (e4m3) tensor made contiguous on CUDA: the copy kernel's name.
+#[cfg(feature = "cuda")]
+#[test]
+fn contiguous_fp8_cuda() -> Result<()> {
+    let device = Device::new_cuda(0)?;
+    let x = Tensor::arange(0f32, 24., &device)?
+        .reshape((2, 3, 4))?
+        .to_dtype(DType::F8E4M3)?;
+    let part = x.narrow(1, 0, 2)?.contiguous()?;
+    let got = part.to_dtype(DType::F32)?.to_vec3::<f32>()?;
+    let want = x
+        .to_dtype(DType::F32)?
+        .narrow(1, 0, 2)?
+        .contiguous()?
+        .to_vec3::<f32>()?;
+    assert_eq!(got, want);
+    Ok(())
+}

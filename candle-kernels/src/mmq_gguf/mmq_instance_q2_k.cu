@@ -134,3 +134,5 @@ extern "C" void launch_mmq_gguf_q2_k(
 
     launch_mmq_case_q2_k((float *)tmp_fixup_ptr, args, (cudaStream_t)stream, cc, nsm, smpbo, warp_size_host);
 }
+
+MMQ_MOE_ENTRY(launch_mmq_gguf_moe_q2_k, GGML_TYPE_Q2_K)

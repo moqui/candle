@@ -134,3 +134,5 @@ extern "C" void launch_mmq_gguf_q8_0(
 
     launch_mmq_case_q8_0((float *)tmp_fixup_ptr, args, (cudaStream_t)stream, cc, nsm, smpbo, warp_size_host);
 }
+
+MMQ_MOE_ENTRY(launch_mmq_gguf_moe_q8_0, GGML_TYPE_Q8_0)

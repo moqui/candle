@@ -3776,6 +3776,70 @@ static __global__ void mul_mat_q(
          tile_x_max_i, tile_y_max_j, kb0_start, kb0_stop);
 }
 
+// A mixture of experts' product over a list of column tiles (as llama.cpp's later MMQ schedules mul_mat_id): tile
+// `blockIdx.x` is one expert's rows `col_low..col_high` of the gathered input (at most mmq_x of them), and
+// `blockIdx.y` a tile of the expert's output rows. Only tiles that hold rows are launched, an expert's next to each
+// other (their blocks share its weights through L2), with no stream-k partition and no fixup.
+struct mmq_moe_tile {
+    int32_t expert;
+    int32_t col_low;
+    int32_t col_high;
+    int32_t pad;
+};
+
+template <ggml_type type, int mmq_x, bool need_check>
+#if __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+    __launch_bounds__(ggml_cuda_get_physical_warp_size()*mmq_get_nwarps_device(), 1)
+#else
+    __launch_bounds__(ggml_cuda_get_physical_warp_size()*mmq_get_nwarps_device(), 2)
+#endif // __CUDA_ARCH__ >= GGML_CUDA_CC_VOLTA
+static __global__ void mul_mat_q_moe(
+        const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
+        const mmq_moe_tile * __restrict__ tiles, float * __restrict__ dst,
+        const int ncols_x, const int nrows_x, const int stride_row_x, const int ncols_y, const int stride_col_dst,
+        const int stride_channel_x) {
+
+    // Skip unused template specializations for faster compilation:
+    if (mmq_x > get_mmq_x_max_device() || mmq_x % mmq_get_granularity_device(mmq_x) != 0) {
+        NO_DEVICE_CODE;
+        return;
+    }
+
+    constexpr int nwarps    = mmq_get_nwarps_device();
+    constexpr int warp_size = ggml_cuda_get_physical_warp_size();
+    constexpr int qk        = ggml_cuda_type_traits<type>::qk;
+    constexpr int mmq_y     = get_mmq_y_device();
+
+    const mmq_moe_tile tile = tiles[blockIdx.x];
+    const int it       = blockIdx.y;
+    const int col_diff = tile.col_high - tile.col_low;
+
+    extern __shared__ int ids_dst_shared[]; // Stored at beginning of shared memory.
+#pragma unroll
+    for (int j0 = 0; j0 < mmq_x; j0 += nwarps*warp_size) {
+        const int j = j0 + threadIdx.y*warp_size + threadIdx.x;
+
+        if (j0 + nwarps*warp_size > mmq_x && j >= mmq_x) {
+            break;
+        }
+
+        ids_dst_shared[j] = j < col_diff ? ids_dst[tile.col_low + j] : 0;
+    }
+    __syncthreads();
+
+    const int offset_y   = tile.col_low*(sizeof(block_q8_1_mmq)/sizeof(int));
+    const int offset_dst = it*mmq_y;
+    const int offset_x   = tile.expert*stride_channel_x + it*mmq_y*stride_row_x;
+
+    const int tile_x_max_i = nrows_x  - it*mmq_y - 1;
+    const int tile_y_max_j = col_diff - 1;
+
+    constexpr bool fixup = false;
+    mul_mat_q_process_tile<type, mmq_x, need_check, fixup>
+        (x, offset_x, y + offset_y, ids_dst_shared, dst + offset_dst, nullptr, stride_row_x, ncols_y, stride_col_dst,
+         tile_x_max_i, tile_y_max_j, 0, ncols_x/qk);
+}
+
 template <ggml_type type, int mmq_x, bool need_check>
 static __global__ void mul_mat_q_stream_k_fixup(const int32_t * ids_dst,
                                                 const int32_t * expert_bounds,
@@ -3955,3 +4019,51 @@ static size_t mmq_get_nbytes_shared(const int mmq_x, const int mmq_y, const int 
     const size_t nbs_y = mmq_x * (sizeof(block_q8_1_mmq));
     return nbs_ids + nbs_x + GGML_PAD(nbs_y, nwarps*warp_size*sizeof(int));
 }
+
+// Launches mul_mat_q_moe over `ntiles` column tiles of mmq_x and the output's row tiles.
+template <ggml_type type, int mmq_x>
+static void launch_mul_mat_q_moe(
+        const char * x, const int * y, const int32_t * ids_dst, const mmq_moe_tile * tiles, int ntiles, float * dst,
+        int64_t ncols_x, int64_t nrows_x, int64_t stride_row_x, int64_t ncols_y, int64_t stride_col_dst,
+        int64_t stride_channel_x, int cc, int warp_size_host, cudaStream_t stream) {
+    const int mmq_y  = (GGML_CUDA_CC_IS_NVIDIA(cc) && ggml_cuda_highest_compiled_arch(cc) >= GGML_CUDA_CC_VOLTA) ? 128 : 64;
+    const int nwarps = 256 / warp_size_host;
+    const int nbytes_shared = mmq_get_nbytes_shared<type>(mmq_x, mmq_y, cc, warp_size_host, nwarps);
+    const int nty = (nrows_x + mmq_y - 1) / mmq_y;
+    const dim3 block_dims(warp_size_host, nwarps, 1);
+    const dim3 grid(ntiles, nty, 1);
+
+    if (nrows_x % mmq_y == 0) {
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_moe<type, mmq_x, false>), nbytes_shared);
+        mul_mat_q_moe<type, mmq_x, false><<<grid, block_dims, nbytes_shared, stream>>>(
+            x, y, ids_dst, tiles, dst, ncols_x, nrows_x, stride_row_x, ncols_y, stride_col_dst, stride_channel_x);
+    } else {
+        CUDA_SET_SHARED_MEMORY_LIMIT((mul_mat_q_moe<type, mmq_x, true>), nbytes_shared);
+        mul_mat_q_moe<type, mmq_x, true><<<grid, block_dims, nbytes_shared, stream>>>(
+            x, y, ids_dst, tiles, dst, ncols_x, nrows_x, stride_row_x, ncols_y, stride_col_dst, stride_channel_x);
+    }
+}
+
+// The extern "C" entry of a type: mmq_x of 16, 32, 48 or 64.
+#define MMQ_MOE_ENTRY(name, type)                                                                                      \
+    extern "C" void name(const void * x, const void * y, const int32_t * ids_dst, const void * tiles, int64_t ntiles, \
+                         void * dst, int64_t ncols_x, int64_t nrows_x, int64_t stride_row_x, int64_t ncols_y,       \
+                         int64_t stride_col_dst, int64_t stride_channel_x, int64_t mmq_x, int cc,                    \
+                         int warp_size_host, void * stream) {                                                        \
+        const mmq_moe_tile * t = (const mmq_moe_tile *) tiles;                                                       \
+        cudaStream_t st = (cudaStream_t) stream;                                                                     \
+        switch (mmq_x) {                                                                                             \
+            case 16: launch_mul_mat_q_moe<type, 16>((const char *) x, (const int *) y, ids_dst, t, ntiles,           \
+                (float *) dst, ncols_x, nrows_x, stride_row_x, ncols_y, stride_col_dst, stride_channel_x, cc,         \
+                warp_size_host, st); break;                                                                          \
+            case 32: launch_mul_mat_q_moe<type, 32>((const char *) x, (const int *) y, ids_dst, t, ntiles,           \
+                (float *) dst, ncols_x, nrows_x, stride_row_x, ncols_y, stride_col_dst, stride_channel_x, cc,         \
+                warp_size_host, st); break;                                                                          \
+            case 48: launch_mul_mat_q_moe<type, 48>((const char *) x, (const int *) y, ids_dst, t, ntiles,           \
+                (float *) dst, ncols_x, nrows_x, stride_row_x, ncols_y, stride_col_dst, stride_channel_x, cc,         \
+                warp_size_host, st); break;                                                                          \
+            default: launch_mul_mat_q_moe<type, 64>((const char *) x, (const int *) y, ids_dst, t, ntiles,           \
+                (float *) dst, ncols_x, nrows_x, stride_row_x, ncols_y, stride_col_dst, stride_channel_x, cc,         \
+                warp_size_host, st); break;                                                                          \
+        }                                                                                                            \
+    }

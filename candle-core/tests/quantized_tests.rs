@@ -1117,6 +1117,9 @@ fn ggml_reference_matmul_error(dtype: GgmlDType) -> Result<f32> {
 
         // Not from the ggml repo.
         GgmlDType::Q8K => 0.00065,
+        // Not from the ggml repo: measured with the port of its quantizer (no importance weights).
+        GgmlDType::IQ4NL => 0.0028,
+        GgmlDType::IQ4XS => 0.0026,
     };
     Ok(err)
 }
@@ -1767,6 +1770,429 @@ fn bench_qmatmul_prefill_cpu() -> Result<()> {
                 m as f64 / secs
             );
         }
+    }
+    Ok(())
+}
+
+fn quantize_iq4(device: &Device) -> Result<()> {
+    ggml_quantization_error_test(GgmlDType::IQ4NL, device, GGML_MAX_QUANTIZATION_TOTAL_ERROR)?;
+    ggml_quantization_error_test(GgmlDType::IQ4XS, device, GGML_MAX_QUANTIZATION_TOTAL_ERROR)?;
+    Ok(())
+}
+
+test_device!(
+    quantize_iq4,
+    quantize_iq4_cpu,
+    quantize_iq4_cuda,
+    quantize_iq4_metal
+);
+
+#[test]
+fn quantized_mm_iq4() -> Result<()> {
+    use quantized::iq_quants::{BlockIQ4nl, BlockIQ4xs};
+    ggml_matmul_error_test::<BlockIQ4nl>()?;
+    ggml_matmul_error_test::<BlockIQ4xs>()?;
+    Ok(())
+}
+
+/// A block written by hand in ggml's layout (as a GGUF stores it) dequantizes to the levels its codes name.
+#[test]
+fn dequantize_iq4_blocks() -> Result<()> {
+    use quantized::iq_quants::KVALUES_IQ4NL;
+    // IQ4_NL: f16 scale 0.5, then 16 bytes: byte j holds code j % 16 low and 15 - j % 16 high.
+    let mut nl = half::f16::from_f32(0.5).to_le_bytes().to_vec();
+    nl.extend((0..16u8).map(|j| j | ((15 - j) << 4)));
+    let q = quantized::QTensor::new(
+        quantized::QStorage::from_data(Cow::Borrowed(&nl), &Device::Cpu, GgmlDType::IQ4NL)?,
+        (32,),
+    )?;
+    let got = q.dequantize(&Device::Cpu)?.to_vec1::<f32>()?;
+    let want: Vec<f32> = (0..16)
+        .map(|j| 0.5 * KVALUES_IQ4NL[j] as f32)
+        .chain((0..16).map(|j| 0.5 * KVALUES_IQ4NL[15 - j] as f32))
+        .collect();
+    assert_eq!(got, want);
+
+    // IQ4_XS: f16 scale 0.25; block ib's 6-bit scale is 32 + ib - 4 (low nibbles in scales_l, high bits in
+    // scales_h), every code 15.
+    let mut xs = half::f16::from_f32(0.25).to_le_bytes().to_vec();
+    let ls: Vec<u16> = (0..8).map(|ib| 32 + ib - 4).collect();
+    let scales_h: u16 = (0..8).map(|ib| (ls[ib] >> 4) << (2 * ib)).sum();
+    xs.extend(scales_h.to_le_bytes());
+    xs.extend((0..4).map(|i| ((ls[2 * i] & 0xf) | ((ls[2 * i + 1] & 0xf) << 4)) as u8));
+    xs.extend([0xffu8; 128]);
+    let q = quantized::QTensor::new(
+        quantized::QStorage::from_data(Cow::Borrowed(&xs), &Device::Cpu, GgmlDType::IQ4XS)?,
+        (256,),
+    )?;
+    let got = q.dequantize(&Device::Cpu)?.to_vec1::<f32>()?;
+    for (i, v) in got.iter().enumerate() {
+        let ib = (i / 32) as f32;
+        assert_eq!(
+            *v,
+            0.25 * (ib - 4.0) * KVALUES_IQ4NL[15] as f32,
+            "element {i}"
+        );
+    }
+    Ok(())
+}
+
+/// The CPU's indexed (mixture-of-experts) matmul gives each chosen expert's own quantized matmul, for an input row
+/// per token and per choice.
+#[test]
+fn indexed_moe_forward_cpu() -> Result<()> {
+    let dev = &Device::Cpu;
+    let (experts, n, k, topk) = (5, 64, 256, 2);
+    // Three tokens go pair by pair, six expert by expert (one expert chosen by none).
+    let id_sets = [
+        vec![4u32, 0, 2, 2, 1, 3],
+        vec![4u32, 0, 2, 4, 1, 3, 0, 2, 3, 4, 2, 0],
+    ];
+    for (dtype, ids) in [
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q8_0,
+        GgmlDType::IQ4XS,
+    ]
+    .into_iter()
+    .flat_map(|d| id_sets.iter().map(move |i| (d, i)))
+    {
+        let batch = ids.len() / topk;
+        let w = Tensor::randn(0f32, 1.0, (experts, n, k), dev)?;
+        // Quantized as rows, then viewed as (experts, n, k), as a GGUF stores experts.
+        let rows = quantized::QTensor::quantize(&w.reshape((experts * n, k))?, dtype)?;
+        let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
+        let qw =
+            quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (experts, n, k))?)?;
+        let ids = Tensor::from_vec(ids.clone(), (batch, topk), dev)?;
+        for x_rows in [1, topk] {
+            let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), dev)?;
+            let got = qw.indexed_moe_forward(&x, &ids)?;
+            assert_eq!(got.dims(), [batch, topk, n]);
+            let ids_v = ids.to_vec2::<u32>()?;
+            for (b, row) in ids_v.iter().enumerate() {
+                for (j, &e) in row.iter().enumerate() {
+                    let xr = x
+                        .get(b)?
+                        .get(if x_rows == 1 { 0 } else { j })?
+                        .unsqueeze(0)?;
+                    // A fresh tensor: quantize reads a view's whole storage, not from its offset.
+                    let we = Tensor::from_vec(
+                        w.get(e as usize)?.flatten_all()?.to_vec1::<f32>()?,
+                        (n, k),
+                        dev,
+                    )?;
+                    let we = quantized::QTensor::quantize(&we, dtype)?;
+                    let want = quantized::QMatMul::from_qtensor(we)?
+                        .forward(&xr)?
+                        .squeeze(0)?;
+                    let diff = (got.get(b)?.get(j)? - want)?
+                        .abs()?
+                        .max(0)?
+                        .to_scalar::<f32>()?;
+                    assert!(diff < 1e-3, "{dtype:?} x_rows {x_rows} ({b}, {j}): {diff}");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The fused CPU SwiGLU mixture of experts gives the step-by-step indexed matmuls' result, for a decode step's few
+/// tokens and for a prompt's many (gate and up in one expert-major pass).
+#[test]
+fn moe_swiglu_cpu() -> Result<()> {
+    for batch in [3, 7] {
+        moe_swiglu_cpu_of(batch)?;
+    }
+    Ok(())
+}
+
+fn moe_swiglu_cpu_of(batch: usize) -> Result<()> {
+    let dev = &Device::Cpu;
+    let (experts, width, n, k, topk) = (5, 256, 256, 512, 2);
+    let stacked =
+        |e: usize, rows: usize, cols: usize, dtype: GgmlDType| -> Result<quantized::QTensor> {
+            let w = Tensor::randn(0f32, 1.0, (e * rows, cols), dev)?;
+            let q = quantized::QTensor::quantize(&w, dtype)?;
+            let storage = quantized::QStorage::from_data(q.data()?, dev, dtype)?;
+            quantized::QTensor::new(storage, (e, rows, cols))
+        };
+    let gate = stacked(experts, width, k, GgmlDType::Q4K)?;
+    let up = stacked(experts, width, k, GgmlDType::Q4K)?;
+    let down = stacked(experts, n, width, GgmlDType::Q5K)?;
+    let x = Tensor::randn(0f32, 1.0, (batch, k), dev)?;
+    let ids: Vec<u32> = (0..batch * topk)
+        .map(|i| (i * 3 % experts) as u32)
+        .collect();
+    let ids = Tensor::from_vec(ids, (batch, topk), dev)?;
+    let weights: Vec<f32> = (0..batch * topk)
+        .map(|i| if i % 2 == 0 { 0.7 } else { 0.3 })
+        .collect();
+    let weights = Tensor::from_vec(weights, (batch, topk), dev)?;
+    let got = quantized::QTensor::moe_swiglu_cpu(&gate, &up, &down, &x, &ids, &weights)?;
+
+    let x3 = x.unsqueeze(1)?;
+    let qm = |q: quantized::QTensor| quantized::QMatMul::from_qtensor(q);
+    let g = qm(gate)?.indexed_moe_forward(&x3, &ids)?;
+    let u = qm(up)?.indexed_moe_forward(&x3, &ids)?;
+    let h = (candle_core::Tensor::silu(&g)? * u)?;
+    let y = qm(down)?.indexed_moe_forward(&h, &ids)?;
+    let want = y.broadcast_mul(&weights.unsqueeze(2)?)?.sum(1)?;
+    let diff = (got - want)?
+        .abs()?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    assert!(diff < 1e-3, "{diff}");
+    Ok(())
+}
+
+/// A Q8_0 matmul through the packed x86 kernels (where the CPU has them) gives what the Q8_0 dot products give: the
+/// activations quantized a scale per 32 values, so a row with outliers keeps its precision.
+#[test]
+fn q8_0_packed_matmul_matches_the_dot_products() -> Result<()> {
+    let dev = &Device::Cpu;
+    let (m, k, n) = (5, 512, 64);
+    let w = Tensor::randn(0f32, 1.0, (n, k), dev)?;
+    let mut lhs = Tensor::randn(0f32, 1.0, (m, k), dev)?.to_vec2::<f32>()?;
+    for (i, row) in lhs.iter_mut().enumerate() {
+        row[i * 37 % k] *= 60.0; // an outlier per row
+    }
+    let lhs_flat: Vec<f32> = lhs.concat();
+    let q = quantized::QTensor::quantize(&w, GgmlDType::Q8_0)?;
+    let got = quantized::QMatMul::from_qtensor(q)?
+        .forward(&Tensor::from_vec(lhs_flat.clone(), (m, k), dev)?)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    // The reference: each row's activations quantized to Q8_0 and dotted with each weight row by vec_dot.
+    let wq = {
+        let mut b = vec![k_quants::BlockQ8_0::zeros(); n * k / 32];
+        k_quants::BlockQ8_0::from_float(&w.flatten_all()?.to_vec1::<f32>()?, &mut b);
+        b
+    };
+    for r in 0..m {
+        let mut xq = vec![k_quants::BlockQ8_0::zeros(); k / 32];
+        k_quants::BlockQ8_0::from_float(&lhs_flat[r * k..(r + 1) * k], &mut xq);
+        for c in 0..n {
+            let want = k_quants::BlockQ8_0::vec_dot(k, &wq[c * k / 32..(c + 1) * k / 32], &xq);
+            let g = got[r * n + c];
+            assert!(
+                (g - want).abs() <= 1e-3 * want.abs().max(1.0),
+                "row {r} col {c}: {g} vs {want}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Matmuls whose weights have a row count that is not a multiple of 16 (Qwen4's 260-row hyper-connection projection)
+/// agree with the dequantized weights' product, on the packed x86 kernels where the CPU has them.
+#[test]
+fn packed_matmul_with_a_partial_tile() -> Result<()> {
+    let dev = &Device::Cpu;
+    for (dtype, n) in [
+        (GgmlDType::Q4K, 260),
+        (GgmlDType::Q6K, 140),
+        (GgmlDType::Q8_0, 260),
+        (GgmlDType::Q8_0, 129),
+    ] {
+        for m in [1, 6] {
+            let k = 512;
+            let w = Tensor::randn(0f32, 1.0, (n, k), dev)?;
+            let x = Tensor::randn(0f32, 1.0, (m, k), dev)?;
+            let q = quantized::QTensor::quantize(&w, dtype)?;
+            let want = x.matmul(&q.dequantize(dev)?.t()?)?;
+            let got = quantized::QMatMul::from_qtensor(q)?.forward(&x)?;
+            let err = (got - &want)?
+                .abs()?
+                .max_keepdim(1)?
+                .max(0)?
+                .to_vec1::<f32>()?[0];
+            let scale = want.abs()?.max_keepdim(1)?.max(0)?.to_vec1::<f32>()?[0];
+            assert!(
+                err < 0.03 * scale,
+                "{dtype:?} n {n} m {m}: {err} of {scale}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// On a CUDA GPU the indexed product reads each chosen expert's rows (an expert's stride is in its dtype's blocks:
+/// Q8_0's of 32 values, not the k-quants' 256): against each expert's own product on the CPU, within the two inputs'
+/// quantization (q8_1 on the GPU), for an input row shared by a token's choices and a row per choice.
+#[cfg(feature = "cuda")]
+#[test]
+fn indexed_moe_forward_cuda_reads_each_expert() -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    let (experts, n, k, topk, batch) = (5, 32, 512, 2, 4);
+    let ids_v: Vec<u32> = vec![4, 0, 2, 3, 1, 4, 3, 2];
+    for dtype in [GgmlDType::Q4K, GgmlDType::Q6K, GgmlDType::Q8_0] {
+        let w = Tensor::randn(0f32, 1.0, (experts, n, k), &Device::Cpu)?;
+        let rows = quantized::QTensor::quantize(&w.reshape((experts * n, k))?, dtype)?;
+        let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
+        let qw =
+            quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (experts, n, k))?)?;
+        let ids = Tensor::from_vec(ids_v.clone(), (batch, topk), dev)?;
+        for x_rows in [1, topk] {
+            let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), &Device::Cpu)?;
+            let got = qw
+                .indexed_moe_forward(&x.to_device(dev)?, &ids)?
+                .to_device(&Device::Cpu)?;
+            for b in 0..batch {
+                for j in 0..topk {
+                    let e = ids_v[b * topk + j] as usize;
+                    let we = Tensor::from_vec(
+                        w.get(e)?.flatten_all()?.to_vec1::<f32>()?,
+                        (n, k),
+                        &Device::Cpu,
+                    )?;
+                    let want = quantized::QMatMul::from_qtensor(quantized::QTensor::quantize(
+                        &we, dtype,
+                    )?)?
+                    .forward(
+                        &x.get(b)?
+                            .get(if x_rows == 1 { 0 } else { j })?
+                            .unsqueeze(0)?,
+                    )?
+                    .squeeze(0)?;
+                    let diff = (got.get(b)?.get(j)? - &want)?
+                        .abs()?
+                        .max(0)?
+                        .to_scalar::<f32>()?;
+                    let scale = want.abs()?.max(0)?.to_scalar::<f32>()?;
+                    assert!(
+                        diff <= 0.02 * scale,
+                        "{dtype:?}, rows {x_rows}, token {b}, choice {j}: off by {diff} of {scale}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The MMQ mixture-of-experts product (a prompt's, on a CUDA GPU) gives what the indexed product gives, for an input
+/// row shared by a token's choices and for a row per choice: experts routed evenly (one column tile each), and
+/// skewed (one expert every token's, several tiles; half of them none) with output rows not a whole number of tiles.
+#[cfg(feature = "cuda")]
+#[test]
+fn moe_mmq_forward_cuda() -> Result<()> {
+    // Rows of 512 values, and of 256 (less than the rows' padding to 512 of the quantized input).
+    for (dtype, k) in [
+        (GgmlDType::Q4K, 512),
+        (GgmlDType::Q5K, 512),
+        (GgmlDType::Q6K, 512),
+        (GgmlDType::Q8_0, 512),
+        (GgmlDType::Q4K, 256),
+        (GgmlDType::Q8_0, 256),
+    ] {
+        moe_mmq_case(dtype, k, 16, 256, 40, false)?;
+    }
+    moe_mmq_case(GgmlDType::Q4K, 512, 24, 200, 150, true)?;
+    moe_mmq_case(GgmlDType::Q6K, 256, 24, 200, 150, true)
+}
+
+#[cfg(feature = "cuda")]
+fn moe_mmq_case(
+    dtype: GgmlDType,
+    k: usize,
+    experts: usize,
+    n: usize,
+    t: usize,
+    skewed: bool,
+) -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    let topk = 4;
+    {
+        let w = Tensor::randn(0f32, 1.0, (experts * n, k), &Device::Cpu)?;
+        let rows = quantized::QTensor::quantize(&w, dtype)?;
+        let storage = quantized::QStorage::from_data(rows.data()?, dev, dtype)?;
+        let q = quantized::QTensor::new(storage, (experts, n, k))?;
+        let q_cpu = quantized::QTensor::new(
+            quantized::QStorage::from_data(rows.data()?, &Device::Cpu, dtype)?,
+            (experts, n, k),
+        )?;
+        let ids: Vec<u32> = (0..t * topk)
+            .map(|i| {
+                let (ti, c) = (i / topk, i % topk);
+                if !skewed {
+                    ((i * 7 + ti) % experts) as u32
+                } else if c == 0 {
+                    0
+                } else {
+                    ((c + ti % 4) % (experts / 2)) as u32
+                }
+            })
+            .collect();
+        let ids = Tensor::from_vec(ids, (t, topk), dev)?;
+        for per_choice in [false, true] {
+            let rows = if per_choice { t * topk } else { t };
+            let x = Tensor::randn(0f32, 1.0, (rows, k), dev)?;
+            let got = q
+                .moe_mmq_forward(&x, &ids)?
+                .expect("a kernel for the dtype");
+            let x3 = if per_choice {
+                x.reshape((t, topk, k))?
+            } else {
+                x.unsqueeze(1)?
+            };
+            // The reference on the CPU, whose indexed product the CPU tests check.
+            let want = q_cpu
+                .indexed_moe_forward(&x3.to_device(&Device::Cpu)?, &ids.to_device(&Device::Cpu)?)?
+                .to_device(dev)?;
+            let err = (&got - &want)?
+                .abs()?
+                .flatten_all()?
+                .max(0)?
+                .to_scalar::<f32>()?;
+            let scale = want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+            // The input quantized a scale per 32 values (MMQ) or per 256 (the CPU): up to about 2% apart on random rows.
+            assert!(
+                err < 0.03 * scale,
+                "{dtype:?} per choice {per_choice}, skewed {skewed}: {err} of {scale}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// One token's product with Q8_0 weights on a CUDA GPU gives the dequantized weights' product: short rows by the gemv
+/// kernels (the input read as f32, to within f32 rounding), longer ones by MMVQ (the input quantized), for row counts
+/// not a multiple of a block's rows.
+#[cfg(feature = "cuda")]
+#[test]
+fn q8_0_gemv_cuda() -> Result<()> {
+    let dev = &Device::new_cuda(0)?;
+    for (n, k) in [
+        (7, 64),
+        (300, 128),
+        (8192, 256),
+        (64, 2048),
+        (2048, 512),
+        (8192, 256),
+        (260, 8192),
+        (300, 4096),
+        (1000, 2048),
+    ] {
+        let w = Tensor::randn(0f32, 1.0, (n, k), &Device::Cpu)?;
+        let q = quantized::QTensor::quantize(&w, GgmlDType::Q8_0)?;
+        let want_w = q.dequantize(&Device::Cpu)?;
+        let storage = quantized::QStorage::from_data(q.data()?, dev, GgmlDType::Q8_0)?;
+        let qm = quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, (n, k))?)?;
+        let x = Tensor::randn(0f32, 1.0, (1, k), &Device::Cpu)?;
+        let want = x.matmul(&want_w.t()?)?;
+        let got = qm.forward(&x.to_device(dev)?)?.to_device(&Device::Cpu)?;
+        let err = (&got - &want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        let scale = want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?;
+        let tol = if k <= 256 { 1e-4 } else { 2e-2 };
+        assert!(err < tol * scale.max(1.0), "({n}, {k}): {err} of {scale}");
     }
     Ok(())
 }

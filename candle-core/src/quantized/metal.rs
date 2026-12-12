@@ -117,6 +117,14 @@ impl QMetalStorage {
                 let vec: Vec<crate::quantized::BlockQ8K> = read_to_vec(&buffer, block_len);
                 crate::quantized::BlockQ8K::to_float(&vec, &mut out);
             }
+            GgmlDType::IQ4NL => {
+                let vec: Vec<crate::quantized::BlockIQ4nl> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ4nl::to_float(&vec, &mut out);
+            }
+            GgmlDType::IQ4XS => {
+                let vec: Vec<crate::quantized::BlockIQ4xs> = read_to_vec(&buffer, block_len);
+                crate::quantized::BlockIQ4xs::to_float(&vec, &mut out);
+            }
         }
 
         let buffer = self
@@ -263,7 +271,7 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            self.dtype.into(),
+            metal_kernel_dtype(self.dtype)?,
             hidden,
             hidden * self.dtype.type_size() / self.dtype.block_size(),
             ids_len,
@@ -328,7 +336,7 @@ impl QMetalStorage {
                 device.device(),
                 &encoder,
                 device.kernels(),
-                self.dtype.into(),
+                metal_kernel_dtype(self.dtype)?,
                 (1, 1, n, k),
                 storage.buffer(),
                 (layout.start_offset() + batch_id * k) * storage.dtype().size_in_bytes(),
@@ -417,7 +425,7 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            self.dtype.into(),
+            metal_kernel_dtype(self.dtype)?,
             src0_l.dims(),
             &src0_stride,
             &self.buffer,
@@ -481,24 +489,27 @@ fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     slice.to_vec()
 }
 
-impl From<GgmlDType> for candle_metal_kernels::GgmlDType {
-    fn from(value: GgmlDType) -> Self {
-        match value {
-            GgmlDType::Q4_0 => candle_metal_kernels::GgmlDType::Q4_0,
-            GgmlDType::Q4_1 => candle_metal_kernels::GgmlDType::Q4_1,
-            GgmlDType::Q5_0 => candle_metal_kernels::GgmlDType::Q5_0,
-            GgmlDType::Q5_1 => candle_metal_kernels::GgmlDType::Q5_1,
-            GgmlDType::Q8_0 => candle_metal_kernels::GgmlDType::Q8_0,
-            GgmlDType::Q8_1 => candle_metal_kernels::GgmlDType::Q8_1,
-            GgmlDType::Q2K => candle_metal_kernels::GgmlDType::Q2K,
-            GgmlDType::Q3K => candle_metal_kernels::GgmlDType::Q3K,
-            GgmlDType::Q4K => candle_metal_kernels::GgmlDType::Q4K,
-            GgmlDType::Q5K => candle_metal_kernels::GgmlDType::Q5K,
-            GgmlDType::Q6K => candle_metal_kernels::GgmlDType::Q6K,
-            GgmlDType::Q8K => candle_metal_kernels::GgmlDType::Q8K,
-            GgmlDType::F16 => candle_metal_kernels::GgmlDType::F16,
-            GgmlDType::F32 => candle_metal_kernels::GgmlDType::F32,
-            GgmlDType::BF16 => candle_metal_kernels::GgmlDType::BF16,
+/// The Metal kernels' name for a quantized dtype; the IQ quantizations have no Metal kernels.
+fn metal_kernel_dtype(value: GgmlDType) -> Result<candle_metal_kernels::GgmlDType> {
+    let dtype = match value {
+        GgmlDType::Q4_0 => candle_metal_kernels::GgmlDType::Q4_0,
+        GgmlDType::Q4_1 => candle_metal_kernels::GgmlDType::Q4_1,
+        GgmlDType::Q5_0 => candle_metal_kernels::GgmlDType::Q5_0,
+        GgmlDType::Q5_1 => candle_metal_kernels::GgmlDType::Q5_1,
+        GgmlDType::Q8_0 => candle_metal_kernels::GgmlDType::Q8_0,
+        GgmlDType::Q8_1 => candle_metal_kernels::GgmlDType::Q8_1,
+        GgmlDType::Q2K => candle_metal_kernels::GgmlDType::Q2K,
+        GgmlDType::Q3K => candle_metal_kernels::GgmlDType::Q3K,
+        GgmlDType::Q4K => candle_metal_kernels::GgmlDType::Q4K,
+        GgmlDType::Q5K => candle_metal_kernels::GgmlDType::Q5K,
+        GgmlDType::Q6K => candle_metal_kernels::GgmlDType::Q6K,
+        GgmlDType::Q8K => candle_metal_kernels::GgmlDType::Q8K,
+        GgmlDType::F16 => candle_metal_kernels::GgmlDType::F16,
+        GgmlDType::F32 => candle_metal_kernels::GgmlDType::F32,
+        GgmlDType::BF16 => candle_metal_kernels::GgmlDType::BF16,
+        GgmlDType::IQ4NL | GgmlDType::IQ4XS => {
+            crate::bail!("no Metal kernels for {value:?}, dequantize it first")
         }
-    }
+    };
+    Ok(dtype)
 }
