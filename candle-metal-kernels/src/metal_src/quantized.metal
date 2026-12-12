@@ -7337,6 +7337,232 @@ kernel void kernel_mul_mm_id(
         sgitg);
 }
 
+// A segment of 16 values of a row as small numbers q, its scale and offset: the values are scale * q - offset. A product
+// sums q with its input first and takes the scale and offset once a segment, a third fewer operations than the
+// dequantized values' product (these kernels are bound by that arithmetic, not by reading the weights).
+static inline void unpack_seg(device const block_q8_0 * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    device const int8_t * p = b->qs + 16*il;
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        q[i/4][i%4] = p[i];
+    }
+    scale = b->d;
+    offset = 0.f;
+}
+
+static inline void unpack_seg(device const block_q4_K * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    device const uchar * p = b->qs + (il/4)*32 + 16*(il&1);
+    const uchar2 sc = get_scale_min_k4_just2((il/4)*2, (il&3)/2, b->scales);
+    const bool high = (il&3) >= 2;
+    const ushort mask = high ? 0xF0 : 0x0F;
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        q[i/4][i%4] = p[i] & mask;
+    }
+    scale = (high ? 1.f/16.f : 1.f) * (float)b->d * sc[0];
+    offset = (float)b->dmin * sc[1];
+}
+
+static inline void unpack_seg(device const block_q5_K * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    device const uchar * p = b->qs + (il/4)*32 + 16*(il&1);
+    device const uchar * h = b->qh + 16*(il&1);
+    const ushort ul = 1 << (il/2);
+    const uchar2 sc = get_scale_min_k4_just2((il/4)*2, (il&3)/2, b->scales);
+    const bool high = (il&3) >= 2;
+    const ushort mask = high ? 0xF0 : 0x0F;
+    const ushort top = high ? 256 : 16;
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        q[i/4][i%4] = (p[i] & mask) + (h[i] & ul ? top : 0);
+    }
+    scale = (high ? 1.f/16.f : 1.f) * (float)b->d * sc[0];
+    offset = (float)b->dmin * sc[1];
+}
+
+static inline void unpack_seg(device const block_q6_K * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    device const uchar * l = (device const uchar *)b->ql + 64*(il/8) + 32*((il/2)&1) + 16*(il&1);
+    device const uchar * h = (device const uchar *)b->qh + 32*(il/8) + 16*(il&1);
+    const float sc = ((device const int8_t *)b->scales)[il];
+    const short part = (il/2) & 3;
+    const ushort mask = part > 1 ? 0xF0 : 0x0F;
+    const ushort bits = 3 << (2*part);
+    // the two high bits above the low four, whose own place is 16 times as high in the upper halves
+    const ushort up = part & 1 ? 2 : 4;
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        q[i/4][i%4] = (l[i] & mask) | ((h[i] & bits) << up);
+    }
+    scale = (part > 1 ? 1.f/16.f : 1.f) * (float)b->d * sc;
+    offset = (float)b->d * sc * 32.f;
+}
+
+static inline void unpack_seg(device const block_iq4_nl * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    device const uchar * p = (device const uchar *)b->qs;
+    const ushort down = 4*il;
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        q[i/4][i%4] = kvalues_iq4nl_f[(p[i] >> down) & 0x0F];
+    }
+    scale = b->d;
+    offset = 0.f;
+}
+
+static inline void unpack_seg(device const block_iq4_xs * b, short il, thread half4x4 & q, thread float & scale, thread float & offset) {
+    const short ib32 = il/2;
+    device const uchar * p = (device const uchar *)b->qs + 16*ib32;
+    const ushort down = 4*(il&1);
+    const short ls = ((b->scales_l[ib32/2] >> 4*(ib32%2)) & 0xf) | (((b->scales_h >> 2*ib32) & 3) << 4);
+    #pragma unroll
+    for (short i = 0; i < 16; ++i) {
+        q[i/4][i%4] = kvalues_iq4nl_f[(p[i] >> down) & 0x0F];
+    }
+    scale = (float)b->d * (ls - 32);
+    offset = 0.f;
+}
+
+static inline float seg_dot(thread const half4x4 & q, thread const float4x4 & x) {
+    return dot(float4(q[0]), x[0]) + dot(float4(q[1]), x[1]) + dot(float4(q[2]), x[2]) + dot(float4(q[3]), x[3]);
+}
+
+static inline float seg_sum(thread const float4x4 & x) {
+    const float4 s = x[0] + x[1] + x[2] + x[3];
+    return s.x + s.y + s.z + s.w;
+}
+
+// A matrix-vector product by segments of 16 values: each thread dequantizes one segment of a row at a time, for 8 rows a
+// threadgroup, and a row's segments are summed over the threadgroup's simdgroups. The kernels above split a row over a
+// simdgroup by whole blocks, which leaves most of it idle where a row has few (an expert's 512 values are 2 blocks), and
+// run a wide row on one simdgroup. One input row (ids null: n_ids 0), or row i / div of src1 for expert ids[i].
+#define MV_SEG_ROWS 8
+
+template<typename block_q, short nl>
+kernel void kernel_mul_mv_seg(
+        device const uchar    * src0s [[buffer(0)]],
+        device const float4x4 * src1 [[buffer(1)]],
+        device const uint     * ids [[buffer(2)]],
+        device       float    * dst [[buffer(3)]],
+        constant     int      & ne00 [[buffer(4)]],
+        constant     int      & ne0 [[buffer(5)]],
+        constant     int      & nb01 [[buffer(6)]],
+        constant     int      & nb02 [[buffer(7)]],
+        constant     int      & div [[buffer(8)]],
+        constant     int      & n_ids [[buffer(9)]],
+        threadgroup  float4   * sums [[threadgroup(0)]],
+        uint2                   tgpig[[threadgroup_position_in_grid]],
+        uint                    tid[[thread_index_in_threadgroup]],
+        uint                    lane[[thread_index_in_simdgroup]],
+        uint                    sg[[simdgroup_index_in_threadgroup]],
+        uint                    nsg[[simdgroups_per_threadgroup]]) {
+    const int pair = tgpig.y;
+    const int segs = ne00 / 16;
+    device const uchar * m = src0s + (n_ids > 0 ? (size_t)ids[pair]*nb02 : 0);
+    device const float4x4 * x = src1 + (size_t)(pair / div)*segs;
+    const int row0 = tgpig.x * MV_SEG_ROWS;
+    const int rows = min(ne0 - row0, MV_SEG_ROWS);
+    device const uchar * w = m + (size_t)row0*nb01;
+    float acc[MV_SEG_ROWS] = { 0.f };
+    for (int s = tid; s < segs; s += 32*nsg) {
+        const float4x4 xs = x[s];
+        const float sx = seg_sum(xs);
+        const int block = s/nl;
+        const short il = s%nl;
+        #pragma unroll
+        for (int r = 0; r < MV_SEG_ROWS; ++r) {
+            half4x4 q;
+            float scale, offset;
+            unpack_seg((device const block_q *)(w + min(r, rows - 1)*nb01) + block, il, q, scale, offset);
+            acc[r] += scale * seg_dot(q, xs) - offset * sx;
+        }
+    }
+    float4 a = simd_sum(float4(acc[0], acc[1], acc[2], acc[3]));
+    float4 b = simd_sum(float4(acc[4], acc[5], acc[6], acc[7]));
+    if (nsg > 1) {
+        if (lane == 0) {
+            sums[2*sg] = a;
+            sums[2*sg + 1] = b;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        a = 0.f;
+        b = 0.f;
+        for (uint i = 0; i < nsg; ++i) {
+            a += sums[2*i];
+            b += sums[2*i + 1];
+        }
+    }
+    if ((int)tid < rows) {
+        dst[(size_t)pair*ne0 + row0 + tid] = tid < 4 ? a[tid] : b[tid - 4];
+    }
+}
+
+// A few input rows' products with one matrix (a decode step's check of drafted tokens, a batched step), the weights read
+// once for up to 8 of them: kernel_mul_mm with a tile of 64 rows of weights by 8 inputs, where its 32 would be mostly
+// empty columns.
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void kernel_mul_mm_few(
+        device const uchar    * src0 [[buffer(0)]],
+        device const float    * src1 [[buffer(1)]],
+        device       float    * dst [[buffer(2)]],
+        constant     int      & ne00 [[buffer(3)]],
+        constant     int      & ne0 [[buffer(4)]],
+        constant     int      & nb01 [[buffer(5)]],
+        constant     int      & ne11 [[buffer(6)]],
+        threadgroup  half     * sa [[threadgroup(0)]],  // 64 x 32
+        threadgroup  float    * sb [[threadgroup(1)]],  // 32 x 8, then the tile's 8 x 64
+        uint2                   tgpig[[threadgroup_position_in_grid]],
+        uint                    tiitg[[thread_index_in_threadgroup]],
+        uint                    sgitg[[simdgroup_index_in_threadgroup]]) {
+    const int row0 = tgpig.x * 64;
+    const int in0 = tgpig.y * 8;
+    const short n_rows = min(ne0 - row0, 64);
+    const short n_cols = min(ne11 - in0, 8);
+    const short thread_row = min((short)(tiitg/2), (short)(n_rows - 1));
+    const short thread_col = min((short)(tiitg/4), (short)(n_cols - 1));
+
+    simdgroup_float8x8 mc[2] = { make_filled_simdgroup_matrix<float, 8>(0.f), make_filled_simdgroup_matrix<float, 8>(0.f) };
+    simdgroup_half8x8  ma;
+    simdgroup_float8x8 mb;
+
+    short il = tiitg % 2;
+    device const block_q * x = (device const block_q *)(src0 + (size_t)(row0 + thread_row)*nb01) + il/nl;
+    device const float   * y = src1 + (size_t)(in0 + thread_col)*ne00 + 8*(tiitg % 4);
+
+    for (int loop_k = 0; loop_k < ne00; loop_k += 32) {
+        half4x4 temp_a;
+        dequantize_func(x, il, temp_a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll(16)
+        for (short i = 0; i < 16; i++) {
+            *(sa + 64*((tiitg/16) + (tiitg%2)*16 + (i/8)*8) + (tiitg/2)%8 + (i&7)*8) = temp_a[i/4][i%4];
+        }
+        if (tiitg < 32) {
+            *(threadgroup float2x4 *)(sb + (tiitg%4)*64 + 8*(tiitg/4)) = *((device float2x4 *) y);
+        }
+        il = (il + 2 < nl) ? il + 2 : il % 2;
+        x  = (il < 2) ? x + (2+nl-1)/nl : x;
+        y += 32;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll(4)
+        for (short ik = 0; ik < 4; ik++) {
+            simdgroup_load(mb, sb + 64*ik);
+            #pragma unroll(2)
+            for (short i = 0; i < 2; i++) {
+                simdgroup_load(ma, sa + 64*(8*ik + 2*sgitg + i));
+                simdgroup_multiply_accumulate(mc[i], mb, ma, mc[i]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short i = 0; i < 2; i++) {
+        simdgroup_store(mc[i], sb + 8*(2*sgitg + i), 64);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (short j = tiitg; j < 64*n_cols; j += 128) {
+        if (j % 64 < n_rows) {
+            dst[(size_t)(in0 + j/64)*ne0 + row0 + j%64] = sb[j];
+        }
+    }
+}
+
 // A mixture of experts' product for many tokens: kernel_mul_mm's, a tile an expert's 64 rows by up to 32 of the (token,
 // choice) pairs that chose it, so each expert's weights are read once for 32 pairs rather than once a pair. `order` is the
 // pairs (token * topk + choice) by expert, `tiles` (expert, where its pairs start in order, how many) with empty ones after
@@ -7546,6 +7772,24 @@ template [[host_name("kernel_mul_mm_id_iq1_s_f32")]]   kernel mat_mm_id_t kernel
 template [[host_name("kernel_mul_mm_id_iq1_m_f32")]]   kernel mat_mm_id_t kernel_mul_mm_id<block_iq1_m,   QK_NL, dequantize_iq1_m>;
 template [[host_name("kernel_mul_mm_id_iq4_nl_f32")]]  kernel mat_mm_id_t kernel_mul_mm_id<block_iq4_nl,  2,     dequantize_iq4_nl>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f32")]]  kernel mat_mm_id_t kernel_mul_mm_id<block_iq4_xs,  QK_NL, dequantize_iq4_xs>;
+
+typedef decltype(kernel_mul_mv_seg<block_q8_0, 2>) mul_mv_seg_q8_0_t;
+
+template [[host_name("kernel_mul_mv_seg_q8_0_f32")]]    kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_q8_0,   2>;
+template [[host_name("kernel_mul_mv_seg_q4_K_f32")]]    kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_q4_K,   QK_NL>;
+template [[host_name("kernel_mul_mv_seg_q5_K_f32")]]    kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_q5_K,   QK_NL>;
+template [[host_name("kernel_mul_mv_seg_q6_K_f32")]]    kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_q6_K,   QK_NL>;
+template [[host_name("kernel_mul_mv_seg_iq4_nl_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq4_nl, 2>;
+template [[host_name("kernel_mul_mv_seg_iq4_xs_f32")]]  kernel mul_mv_seg_q8_0_t kernel_mul_mv_seg<block_iq4_xs, QK_NL>;
+
+typedef decltype(kernel_mul_mm_few<block_q8_0, 2, dequantize_q8_0>) mul_mm_few_t;
+
+template [[host_name("kernel_mul_mm_few_q8_0_f32")]]    kernel mul_mm_few_t kernel_mul_mm_few<block_q8_0,   2,     dequantize_q8_0>;
+template [[host_name("kernel_mul_mm_few_q4_K_f32")]]    kernel mul_mm_few_t kernel_mul_mm_few<block_q4_K,   QK_NL, dequantize_q4_K>;
+template [[host_name("kernel_mul_mm_few_q5_K_f32")]]    kernel mul_mm_few_t kernel_mul_mm_few<block_q5_K,   QK_NL, dequantize_q5_K>;
+template [[host_name("kernel_mul_mm_few_q6_K_f32")]]    kernel mul_mm_few_t kernel_mul_mm_few<block_q6_K,   QK_NL, dequantize_q6_K>;
+template [[host_name("kernel_mul_mm_few_iq4_nl_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq4_nl, 2,     dequantize_iq4_nl>;
+template [[host_name("kernel_mul_mm_few_iq4_xs_f32")]]  kernel mul_mm_few_t kernel_mul_mm_few<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
 
 typedef decltype(kernel_mul_mm_moe<block_q4_0, 2, dequantize_q4_0>) mat_mm_moe_t;
 

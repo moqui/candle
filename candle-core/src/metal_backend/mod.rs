@@ -1761,6 +1761,34 @@ impl BackendStorage for MetalStorage {
                 )
             }
         };
+        // A few rows by the rows of a transposed weight, as a decoder's projections multiply.
+        let few = b == 1
+            && (2..=8).contains(&m)
+            && self.dtype == DType::F32
+            && k.is_multiple_of(16)
+            && lhs_l.is_contiguous()
+            && rhs_l.stride()[rhs_l.stride().len() - 2..] == [1, k];
+        if few {
+            use candle_metal_kernels::{FusedArg, FusedGrid};
+            let f = DType::F32.size_in_bytes();
+            candle_metal_kernels::call_fused(
+                &self.device.device,
+                &encoder,
+                &self.device.kernels,
+                "rows_product_f32",
+                &[
+                    FusedArg::In(&self.buffer, lhs_l.start_offset() * f),
+                    FusedArg::In(&rhs.buffer, rhs_l.start_offset() * f),
+                    FusedArg::Out(&buffer, 0),
+                    FusedArg::I32(k as i32),
+                    FusedArg::I32(n as i32),
+                ],
+                &[],
+                FusedGrid::Simds([n.div_ceil(8), m, 1]),
+            )
+            .map_err(MetalError::from)?;
+            return Ok(Self::new(buffer, self.device.clone(), m * n, self.dtype()));
+        }
         candle_metal_kernels::call_mlx_gemm(
             &self.device.device,
             &encoder,

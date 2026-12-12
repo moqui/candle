@@ -4,6 +4,10 @@ use crate::{DType, Layout, MetalDevice, MetalStorage, Result, Shape, D};
 use candle_metal_kernels::metal::Buffer;
 use std::sync::Arc;
 
+/// The most input rows a product takes by [`candle_metal_kernels::call_quantized_matmul_few`]; more go through the
+/// matrix kernels.
+const FEW_ROWS: usize = 8;
+
 pub struct QMetalStorage {
     dtype: GgmlDType,
     device: MetalDevice,
@@ -327,6 +331,34 @@ impl QMetalStorage {
             .with_label("qmatmul")
             .build()?;
         let encoder = device.command_encoder()?;
+        // A few wide rows by segments over several simdgroups: the kernels below run a row on one, and wait on it.
+        if let (1, true, Some(name)) = (
+            m,
+            k >= 4096 && n <= 1024,
+            candle_metal_kernels::quantized_matmul_mv_seg_kernel(metal_kernel_dtype(self.dtype)),
+        ) {
+            candle_metal_kernels::call_quantized_matmul_mv_seg(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                name,
+                (1, n, k),
+                k / self.dtype.block_size() * self.dtype.type_size(),
+                1,
+                8,
+                &self.buffer,
+                (
+                    storage.buffer(),
+                    layout.start_offset() * storage.dtype().size_in_bytes(),
+                ),
+                None,
+                &dst,
+            )
+            .map_err(MetalError::from)?;
+            let dst_storage =
+                crate::MetalStorage::new(dst, device.clone(), dst_shape.elem_count(), DType::F32);
+            return Ok((dst_storage, dst_shape));
+        }
         // In some cases it would be better to use the mm variant, though it has its drawbacks
         // around memory alignment.
         for batch_id in 0..m {
@@ -396,6 +428,31 @@ impl QMetalStorage {
         let encoder = device.command_encoder()?;
 
         assert_eq!(storage.dtype(), DType::F32);
+
+        // A few rows by kernels of their own, rather than as a matrix kernel's tile of 32.
+        let rows = src_shape.elem_count() / k;
+        if self_shape.rank() == 2
+            && rows <= FEW_ROWS
+            && candle_metal_kernels::call_quantized_matmul_few(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                metal_kernel_dtype(self.dtype),
+                (rows, n, k),
+                k / self.dtype.block_size() * self.dtype.type_size(),
+                &self.buffer,
+                (
+                    storage.buffer(),
+                    layout.start_offset() * storage.dtype().size_in_bytes(),
+                ),
+                &dst,
+            )
+            .map_err(MetalError::from)?
+        {
+            let n = dst_shape.elem_count();
+            let dst_storage = crate::MetalStorage::new(dst, device.clone(), n, DType::F32);
+            return Ok((dst_storage, dst_shape));
+        }
 
         if self_shape.rank() > 4 {
             crate::bail!("weight rank ({}) must be <= 4", self_shape.rank())
@@ -490,6 +547,37 @@ impl QMetalStorage {
             .with_label("indexed_moe")
             .build()?;
         let encoder = device.command_encoder()?;
+        let row_bytes = k / self.dtype.block_size() * self.dtype.type_size();
+        // Short rows by segments: the block-wise kernels leave most of a simdgroup idle on a row of 2 blocks (a
+        // SwiGLU expert's down projection, 512 wide: half the time on an M1 Pro), and are the faster on longer ones.
+        let by_segments = (k < 1024)
+            .then(|| {
+                candle_metal_kernels::quantized_matmul_mv_seg_kernel(metal_kernel_dtype(self.dtype))
+            })
+            .flatten();
+        if let Some(name) = by_segments {
+            candle_metal_kernels::call_quantized_matmul_mv_seg(
+                device.device(),
+                &encoder,
+                device.kernels(),
+                name,
+                (tokens * topk, n, k),
+                row_bytes,
+                topk / rows,
+                1,
+                &self.buffer,
+                (x.buffer(), x_l.start_offset() * DType::F32.size_in_bytes()),
+                Some((
+                    ids.buffer(),
+                    ids_l.start_offset() * DType::U32.size_in_bytes(),
+                )),
+                &dst,
+            )
+            .map_err(MetalError::from)?;
+            drop(encoder);
+            let storage = MetalStorage::new(dst, device, shape.elem_count(), DType::F32);
+            return Ok((storage, shape));
+        }
         candle_metal_kernels::call_quantized_matmul_mv_id(
             device.device(),
             &encoder,

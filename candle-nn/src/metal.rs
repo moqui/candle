@@ -73,3 +73,10 @@ pub fn run(
     .map_err(candle::MetalError::from)?;
     Ok(())
 }
+
+/// Threadgroups for `rows` rows reduced each in one: a simdgroup a row for a prompt's many, 8 for a decode step's few,
+/// which would leave the GPU waiting on one simdgroup's length; with the threadgroup memory their sums take.
+pub fn rows_grid(rows: usize) -> (FusedGrid, [usize; 1]) {
+    let simds = if rows <= 64 { 8 } else { 1 };
+    (FusedGrid::Groups([rows, 1, 1], 32 * simds), [8 * 4])
+}

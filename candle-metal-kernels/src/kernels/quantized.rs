@@ -247,6 +247,150 @@ pub fn call_quantized_matmul_mv_id(
     Ok(())
 }
 
+/// Whether [`call_quantized_matmul_mv_seg`] has a kernel for `dtype`.
+pub fn quantized_matmul_mv_seg_kernel(dtype: GgmlDType) -> Option<&'static str> {
+    match dtype {
+        GgmlDType::Q8_0 => Some("kernel_mul_mv_seg_q8_0_f32"),
+        GgmlDType::Q4K => Some("kernel_mul_mv_seg_q4_K_f32"),
+        GgmlDType::Q5K => Some("kernel_mul_mv_seg_q5_K_f32"),
+        GgmlDType::Q6K => Some("kernel_mul_mv_seg_q6_K_f32"),
+        GgmlDType::IQ4NL => Some("kernel_mul_mv_seg_iq4_nl_f32"),
+        GgmlDType::IQ4XS => Some("kernel_mul_mv_seg_iq4_xs_f32"),
+        _ => None,
+    }
+}
+
+/// `pairs` input rows' products with `(n, k)` weights of rows of `row_bytes`, by segments of 16 values over `simds`
+/// simdgroups a threadgroup of 8 rows: row `i / div` of `lhs` with the matrix `ids[i]` picks in `rhs`, or with `rhs`
+/// itself without ids (`div` 1).
+#[allow(clippy::too_many_arguments)]
+pub fn call_quantized_matmul_mv_seg(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    name: &'static str,
+    (pairs, n, k): (usize, usize, usize),
+    row_bytes: usize,
+    div: usize,
+    simds: usize,
+    rhs: &Buffer,
+    lhs: (&Buffer, usize),
+    ids: Option<(&Buffer, usize)>,
+    dst: &Buffer,
+) -> Result<(), MetalKernelError> {
+    use super::fused::{call_of, FusedArg, FusedGrid};
+    // Without ids the kernel reads none: the input in their place.
+    let (by_id, ids) = (ids.is_some(), ids.unwrap_or(lhs));
+    call_of(
+        device,
+        ep,
+        kernels,
+        Source::Quantized,
+        name,
+        &[
+            FusedArg::In(rhs, 0),
+            FusedArg::In(lhs.0, lhs.1),
+            FusedArg::In(ids.0, ids.1),
+            FusedArg::Out(dst, 0),
+            FusedArg::I32(k as i32),
+            FusedArg::I32(n as i32),
+            FusedArg::I32(row_bytes as i32),
+            FusedArg::I32((n * row_bytes) as i32),
+            FusedArg::I32(div as i32),
+            FusedArg::I32(if by_id { pairs as i32 } else { 0 }),
+        ],
+        &[simds * 2 * 16],
+        FusedGrid::Groups([divide(n, 8), pairs, 1], 32 * simds),
+    )
+}
+
+/// The kernel of a few rows' products as a matrix tile, for `dtype` ([`call_quantized_matmul_few`]).
+fn few_kernel(dtype: GgmlDType) -> Option<&'static str> {
+    match dtype {
+        GgmlDType::Q8_0 => Some("kernel_mul_mm_few_q8_0_f32"),
+        GgmlDType::Q4K => Some("kernel_mul_mm_few_q4_K_f32"),
+        GgmlDType::Q5K => Some("kernel_mul_mm_few_q5_K_f32"),
+        GgmlDType::Q6K => Some("kernel_mul_mm_few_q6_K_f32"),
+        GgmlDType::IQ4NL => Some("kernel_mul_mm_few_iq4_nl_f32"),
+        GgmlDType::IQ4XS => Some("kernel_mul_mm_few_iq4_xs_f32"),
+        _ => None,
+    }
+}
+
+/// The products of `m` input rows (a few) with the `(n, k)` weights `rhs` of rows of `row_bytes`, into `dst` `(m, n)`:
+/// for a few wide rows of weights by segments over several simdgroups, for small weights as one input's product, each
+/// input its own in one dispatch, else as matrix tiles of 64 rows of weights by 8 inputs: the fastest at each shape for
+/// 3 rows on an M1 Pro. False where the dtype has no kernel, and nothing is done.
+#[allow(clippy::too_many_arguments)]
+pub fn call_quantized_matmul_few(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: GgmlDType,
+    (m, n, k): (usize, usize, usize),
+    row_bytes: usize,
+    rhs: &Buffer,
+    lhs: (&Buffer, usize),
+    dst: &Buffer,
+) -> Result<bool, MetalKernelError> {
+    use super::fused::{call_of, FusedArg, FusedGrid};
+    let (Some(name), Some(seg)) = (few_kernel(dtype), quantized_matmul_mv_seg_kernel(dtype)) else {
+        return Ok(false);
+    };
+    if k >= 4096 && n <= 1024 {
+        call_quantized_matmul_mv_seg(
+            device,
+            ep,
+            kernels,
+            seg,
+            (m, n, k),
+            row_bytes,
+            1,
+            8,
+            rhs,
+            lhs,
+            None,
+            dst,
+        )?;
+        return Ok(true);
+    }
+    // (The k-quants' kernels write four rows at a time, into the next input's where n is no multiple of it.)
+    if n < 4096 && n * k <= 1 << 20 && n.is_multiple_of(8) {
+        call_quantized_matmul_mv_t(
+            device,
+            ep,
+            kernels,
+            dtype,
+            (1, m, n, k),
+            lhs.0,
+            lhs.1,
+            rhs,
+            0,
+            dst,
+        )?;
+        return Ok(true);
+    }
+    call_of(
+        device,
+        ep,
+        kernels,
+        Source::Quantized,
+        name,
+        &[
+            FusedArg::In(rhs, 0),
+            FusedArg::In(lhs.0, lhs.1),
+            FusedArg::Out(dst, 0),
+            FusedArg::I32(k as i32),
+            FusedArg::I32(n as i32),
+            FusedArg::I32(row_bytes as i32),
+            FusedArg::I32(m as i32),
+        ],
+        &[64 * 32 * 2, 8 * 64 * 4],
+        FusedGrid::Groups([divide(n, 64), divide(m, 8), 1], 128),
+    )
+    .map(|()| true)
+}
+
 /// Whether [`call_quantized_matmul_moe`] has a kernel for `dtype`.
 pub fn quantized_matmul_moe_kernel(dtype: GgmlDType) -> Option<&'static str> {
     match dtype {

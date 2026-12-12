@@ -882,12 +882,13 @@ impl candle::CustomOp3 for AddGated {
         s3: &candle::MetalStorage,
         l3: &Layout,
     ) -> Result<(candle::MetalStorage, Shape)> {
-        use crate::metal::{self, FusedArg, FusedGrid};
+        use crate::metal::{self, FusedArg};
         use candle::backend::BackendStorage;
         let (t, n) = l1.shape().dims2()?;
         let dev = s1.device();
         let (v_s, v_l) = self.v.storage_and_layout();
         let out = metal::output(dev, t * n, DType::F32, "add_gated")?;
+        let (grid, sums) = metal::rows_grid(t);
         metal::run(
             dev,
             "add_gated_f32",
@@ -899,8 +900,8 @@ impl candle::CustomOp3 for AddGated {
                 FusedArg::Out(&out, 0),
                 FusedArg::I32(n as i32),
             ],
-            &[],
-            FusedGrid::Simds([t, 1, 1]),
+            &sums,
+            grid,
         )?;
         Ok((
             metal::storage(out, dev, t * n, DType::F32),

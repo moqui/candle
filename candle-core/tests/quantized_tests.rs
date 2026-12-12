@@ -2098,7 +2098,7 @@ fn quantized_products_metal() -> Result<()> {
         GgmlDType::IQ4XS,
     ] {
         // Qwen4's shapes: the experts' projections, and rows not a multiple of a kernel's.
-        for (n, k) in [(64usize, 512usize), (260, 1024), (33, 256)] {
+        for (n, k) in [(64usize, 512usize), (260, 1024), (33, 256), (20, 8192)] {
             let w = Tensor::randn(0f32, 1.0, (experts * n, k), cpu)?;
             let q = quantized::QTensor::quantize(&w, dtype)?;
             let dense = q.dequantize(cpu)?;

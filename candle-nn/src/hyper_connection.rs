@@ -104,13 +104,14 @@ impl candle::CustomOp2 for HcNorm {
         s2: &candle::MetalStorage,
         l2: &Layout,
     ) -> Result<(candle::MetalStorage, Shape)> {
-        use crate::metal::{self, FusedArg, FusedGrid};
+        use crate::metal::{self, FusedArg};
         use candle::backend::BackendStorage;
         use candle::DType;
         let (rows, hc, d) = l1.shape().dims3()?;
         let dev = s1.device();
         let n = rows * hc * d;
         let y = metal::output(dev, n, DType::F32, "hc_norm")?;
+        let (grid, sums) = metal::rows_grid(rows * hc);
         metal::run(
             dev,
             "hc_norm_f32",
@@ -122,8 +123,8 @@ impl candle::CustomOp2 for HcNorm {
                 FusedArg::I32(d as i32),
                 FusedArg::F32(self.eps),
             ],
-            &[],
-            FusedGrid::Simds([rows * hc, 1, 1]),
+            &sums,
+            grid,
         )?;
         Ok((metal::storage(y, dev, n, DType::F32), l1.shape().clone()))
     }

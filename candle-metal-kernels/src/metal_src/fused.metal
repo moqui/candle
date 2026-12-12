@@ -11,9 +11,25 @@ constant constexpr float LOWEST = -1e30f;
 static inline float silu_f(float x) { return x / (1.f + exp(-x)); }
 static inline float sigmoid_f(float x) { return 1.f / (1.f + exp(-x)); }
 
+// The sum of v over a threadgroup of nsg simdgroups; one alone needs no barrier.
+static inline float group_sum(float v, threadgroup float *by, uint sg, uint nsg) {
+    v = simd_sum(v);
+    if (nsg == 1) {
+        return v;
+    }
+    by[sg] = v;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    v = 0.f;
+    for (uint i = 0; i < nsg; ++i) {
+        v += by[i];
+    }
+    return v;
+}
+
 // ---- Hyper-connections ----
 
-// y[r][s][j] = x[r][s][j] * rsqrt(mean_j(x[r][s][:]^2) + eps) * w[s][j]: a simdgroup a (row, stream).
+// y[r][s][j] = x[r][s][j] * rsqrt(mean_j(x[r][s][:]^2) + eps) * w[s][j]: a threadgroup a (row, stream), several
+// simdgroups where the rows are few (a decode step's), so they do not wait on one.
 kernel void hc_norm_f32(
         device const float *x [[buffer(0)]],
         device const float *w [[buffer(1)]],
@@ -21,17 +37,21 @@ kernel void hc_norm_f32(
         constant int &hc [[buffer(3)]],
         constant int &d [[buffer(4)]],
         constant float &eps [[buffer(5)]],
+        threadgroup float *by [[threadgroup(0)]],
         uint rs [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]]) {
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint nsg [[simdgroups_per_threadgroup]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const int nt = nsg * 32;
     device const float *xr = x + (size_t)rs * d;
     device float *yr = y + (size_t)rs * d;
     device const float *ws = w + (size_t)(rs % hc) * d;
     float sum = 0.f;
-    for (int j = lane; j < d; j += 32) {
+    for (int j = tid; j < d; j += nt) {
         sum += xr[j] * xr[j];
     }
-    const float inv = rsqrt(simd_sum(sum) / d + eps);
-    for (int j = lane; j < d; j += 32) {
+    const float inv = rsqrt(group_sum(sum, by, sg, nsg) / d + eps);
+    for (int j = tid; j < d; j += nt) {
         yr[j] = xr[j] * inv * ws[j];
     }
 }
@@ -179,7 +199,7 @@ kernel void weighted_sum_f32(
     out[(size_t)at.y * n + at.x] = acc;
 }
 
-// out[t] = base[t] + y[t] * sigmoid(x[t] . v): a simdgroup a row.
+// out[t] = base[t] + y[t] * sigmoid(x[t] . v): a threadgroup a row, as hc_norm.
 kernel void add_gated_f32(
         device const float *base [[buffer(0)]],
         device const float *y [[buffer(1)]],
@@ -187,16 +207,55 @@ kernel void add_gated_f32(
         device const float *v [[buffer(3)]],
         device float *out [[buffer(4)]],
         constant int &n [[buffer(5)]],
+        threadgroup float *by [[threadgroup(0)]],
         uint t [[threadgroup_position_in_grid]],
-        uint lane [[thread_index_in_simdgroup]]) {
+        uint sg [[simdgroup_index_in_threadgroup]],
+        uint nsg [[simdgroups_per_threadgroup]],
+        uint tid [[thread_index_in_threadgroup]]) {
+    const int nt = nsg * 32;
     const size_t r = (size_t)t * n;
     float dot = 0.f;
-    for (int j = lane; j < n; j += 32) {
+    for (int j = tid; j < n; j += nt) {
         dot += x[r + j] * v[j];
     }
-    const float g = sigmoid_f(simd_sum(dot));
-    for (int j = lane; j < n; j += 32) {
+    const float g = sigmoid_f(group_sum(dot, by, sg, nsg));
+    for (int j = tid; j < n; j += nt) {
         out[r + j] = base[r + j] + y[r + j] * g;
+    }
+}
+
+// The products of a few rows of x (m, k) with the rows of w (n, k), (m, n): what gemm takes as a tile of 32 and gemv one
+// row at a time. A simdgroup 8 rows of w for one of x; k a multiple of 16.
+kernel void rows_product_f32(
+        device const float4x4 *x [[buffer(0)]],
+        device const float4x4 *w [[buffer(1)]],
+        device float *out [[buffer(2)]],
+        constant int &k [[buffer(3)]],
+        constant int &n [[buffer(4)]],
+        uint2 tg [[threadgroup_position_in_grid]],
+        uint lane [[thread_index_in_simdgroup]]) {
+    const int segs = k / 16;
+    const int row0 = tg.x * 8;
+    const int rows = min(n - row0, 8);
+    device const float4x4 *xr = x + (size_t)tg.y * segs;
+    float4 a = 0.f, b = 0.f;
+    for (int s = lane; s < segs; s += 32) {
+        const float4x4 xs = xr[s];
+        #pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float4x4 ws = w[(size_t)(row0 + min(r, rows - 1)) * segs + s];
+            const float d = dot(ws[0], xs[0]) + dot(ws[1], xs[1]) + dot(ws[2], xs[2]) + dot(ws[3], xs[3]);
+            if (r < 4) {
+                a[r] += d;
+            } else {
+                b[r - 4] += d;
+            }
+        }
+    }
+    a = simd_sum(a);
+    b = simd_sum(b);
+    if ((int)lane < rows) {
+        out[(size_t)tg.y * n + row0 + lane] = lane < 4 ? a[lane] : b[lane - 4];
     }
 }
 
@@ -538,6 +597,7 @@ kernel void attention_gated(
     device const float *qr = q + ((size_t)t * H + h) * D + lane * DPL;
     float qv[DPL];
     float acc[DPL];
+    #pragma unroll
     for (int i = 0; i < DPL; ++i) {
         qv[i] = qr[i];
         acc[i] = 0.f;
@@ -554,6 +614,7 @@ kernel void attention_gated(
         }
         device const C *kr = keys + (size_t)j * D;
         float dot = 0.f;
+        #pragma unroll
         for (int i = 0; i < DPL; ++i) {
             dot += qv[i] * cache_load(kr[i]);
         }
@@ -562,6 +623,7 @@ kernel void attention_gated(
         const float old = exp(m - nm);
         const float p = exp(s - nm);
         device const C *vr = values + (size_t)j * D;
+        #pragma unroll
         for (int i = 0; i < DPL; ++i) {
             acc[i] = acc[i] * old + p * cache_load(vr[i]);
         }
@@ -571,16 +633,19 @@ kernel void attention_gated(
     if (lane == 0) {
         ml[sg] = float2(m, l);
     }
+    #pragma unroll
     for (int i = 0; i < DPL; ++i) {
         acc_of[sg * D + lane * DPL + i] = acc[i];
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float M = LOWEST;
+    #pragma unroll
     for (int w = 0; w < ATTN_SIMDS; ++w) {
         M = max(M, ml[w].x);
     }
     float by[ATTN_SIMDS];
     float L = 0.f;
+    #pragma unroll
     for (int w = 0; w < ATTN_SIMDS; ++w) {
         by[w] = exp(ml[w].x - M);
         L += ml[w].y * by[w];
@@ -588,6 +653,7 @@ kernel void attention_gated(
     device const float *gate = qg + ((size_t)t * H + h) * 2 * D + D;
     for (int d = tid; d < D; d += ATTN_SIMDS * 32) {
         float o = 0.f;
+        #pragma unroll
         for (int w = 0; w < ATTN_SIMDS; ++w) {
             o += acc_of[w * D + d] * by[w];
         }
@@ -825,7 +891,9 @@ kernel void gdn_rule(
     const float ah = a[h];
     const size_t rows = ((size_t)h * D + lane * R) * D + col0;
     vec<float, R> s[GDN_COLS];
+    #pragma unroll
     for (int c = 0; c < GDN_COLS; ++c) {
+        #pragma unroll
         for (int r = 0; r < R; ++r) {
             s[c][r] = state_in[rows + r * D + c];
         }
@@ -836,6 +904,7 @@ kernel void gdn_rule(
         device const float *kr = qr + Hk * D;
         device const float *vr = row + 2 * Hk * D + h * D + col0;
         vec<float, R> q, k;
+        #pragma unroll
         for (int r = 0; r < R; ++r) {
             q[r] = qr[r];
             k[r] = kr[r];
@@ -854,6 +923,7 @@ kernel void gdn_rule(
         const float4 p1 = simd_sum(float4(dot(s[4], k), dot(s[5], k), dot(s[6], k), dot(s[7], k)));
         const float4 d0 = beta * (float4(vr[0], vr[1], vr[2], vr[3]) - decay * p0);
         const float4 d1 = beta * (float4(vr[4], vr[5], vr[6], vr[7]) - decay * p1);
+        #pragma unroll
         for (int c = 0; c < 4; ++c) {
             s[c] = s[c] * decay + k * d0[c];
             s[c + 4] = s[c + 4] * decay + k * d1[c];
@@ -864,7 +934,9 @@ kernel void gdn_rule(
             out[((size_t)t * Hv + h) * D + col0 + lane] = lane < 4 ? o0[lane] : o1[lane - 4];
         }
     }
+    #pragma unroll
     for (int c = 0; c < GDN_COLS; ++c) {
+        #pragma unroll
         for (int r = 0; r < R; ++r) {
             state_out[rows + r * D + c] = s[c][r];
         }
