@@ -45,7 +45,9 @@
 //! the device is lost while work is pending), the results of the ops in it are not there: the op
 //! whose recording submitted the batch gets the error, and the device is marked lost, so that every
 //! later op on it, and every read, fails too rather than see stale data (as CUDA's errors are
-//! sticky). The process must open the device again, which it can only do by restarting.
+//! sticky). The process must open the device again, which it can only do by restarting: a known
+//! limit, as devices live as long as the process, so a long-lived one (a server's ML helper) keeps
+//! failing on that device until it restarts.
 //!
 //! # Where results differ from the CPU's
 //!

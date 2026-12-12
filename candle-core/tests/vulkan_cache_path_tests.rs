@@ -4,8 +4,12 @@
 
 use candle_core::{test_utils::vulkan_test_device, vulkan, Result, Tensor};
 
+/// The tests one at a time: the path is the process's.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn pipeline_cache_path_set_after_the_device_opened() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let dir = std::env::temp_dir().join(format!("candle-vulkan-path-{}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     let result = check(&dir);
@@ -55,5 +59,36 @@ fn check(dir: &std::path::Path) -> Result<()> {
     assert_eq!(x.tanh()?.to_vec1::<f32>()?.len(), 10);
     vulkan::save_pipeline_caches()?;
     assert!(!file.exists());
+    Ok(())
+}
+
+/// Saves from several threads at once each write the whole file (they share its temporary file, so
+/// they take turns).
+#[test]
+fn saves_from_several_threads_take_turns() -> Result<()> {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = std::env::temp_dir().join(format!("candle-vulkan-saves-{}", std::process::id()));
+    std::fs::create_dir_all(&dir)?;
+    let device = vulkan_test_device()?;
+    let x = Tensor::arange(0f32, 10., &device)?;
+    assert_eq!(x.sqrt()?.to_vec1::<f32>()?.len(), 10);
+    let path = dir.join("pipelines.bin");
+    vulkan::set_pipeline_cache_path(Some(path));
+    let results: Vec<Result<()>> = std::thread::scope(|s| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| s.spawn(vulkan::save_pipeline_caches))
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    vulkan::set_pipeline_cache_path(None);
+    let leftovers = std::fs::read_dir(&dir)?
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+        .count();
+    std::fs::remove_dir_all(&dir)?;
+    for r in results {
+        r?;
+    }
+    assert_eq!(leftovers, 0);
     Ok(())
 }

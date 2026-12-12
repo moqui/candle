@@ -217,6 +217,9 @@ pub(crate) struct Caps {
     pub(crate) coopmat_bf16: Option<[u32; 3]>,
     /// The largest shared memory a workgroup may use, in bytes.
     pub(crate) max_shared: u32,
+    /// The most invocations in a workgroup, and in its x dimension.
+    pub(crate) max_workgroup_invocations: u32,
+    pub(crate) max_workgroup_size_x: u32,
 }
 
 impl Caps {
@@ -321,6 +324,8 @@ struct Pipelines {
     pipelines: HashMap<(&'static str, SpecKey), vk::Pipeline>,
     /// Pipelines were created since the cache was last saved.
     dirty: bool,
+    /// The pipelines created so far, so that a save can tell whether one came after its data.
+    built: u64,
     last_save: Option<std::time::Instant>,
     /// The least time between two saves at sync points.
     save_interval: std::time::Duration,
@@ -348,6 +353,8 @@ pub(crate) struct DeviceInner {
     completed: AtomicU64,
     /// The file the pipeline cache is kept in, if any.
     cache_path: Mutex<Option<PathBuf>>,
+    /// Held across a save, so that two threads never write the same temporary file.
+    save_lock: Mutex<()>,
     cache_header: [u8; 32],
     pub(crate) rng: Mutex<(u64, rand::rngs::StdRng)>,
     /// Why the device takes no more work: a batch failed to submit, or the device was lost while
@@ -626,6 +633,8 @@ impl DeviceInner {
             coopmat_f16,
             coopmat_bf16,
             max_shared: limits.max_compute_shared_memory_size,
+            max_workgroup_invocations: limits.max_compute_work_group_invocations,
+            max_workgroup_size_x: limits.max_compute_work_group_size[0],
         };
         tracing::debug!("vulkan: {}: {caps:?}", info.name);
 
@@ -839,6 +848,7 @@ impl DeviceInner {
                 modules: HashMap::new(),
                 pipelines: HashMap::new(),
                 dirty: false,
+                built: 0,
                 last_save: None,
                 save_interval: DEFAULT_SAVE_INTERVAL,
             }),
@@ -847,6 +857,7 @@ impl DeviceInner {
             submitted: AtomicU64::new(0),
             completed: AtomicU64::new(0),
             cache_path: Mutex::new(cache_path),
+            save_lock: Mutex::new(()),
             cache_header,
             rng: Mutex::new((seed, rand::rngs::StdRng::seed_from_u64(seed))),
             lost: OnceLock::new(),
@@ -1564,6 +1575,7 @@ impl DeviceInner {
         .map_err(|(_, e)| vk_error(&format!("creating the {} pipeline", kernel.name), e))?[0];
         pipes.pipelines.insert((kernel.name, key), pipeline);
         pipes.dirty = true;
+        pipes.built += 1;
         Ok(pipeline)
     }
 
@@ -1620,27 +1632,37 @@ impl DeviceInner {
     /// Writes the pipeline cache to its file ([`set_pipeline_cache_path`], else the one
     /// `CANDLE_VULKAN_PIPELINE_CACHE` names, with `.N` added for device N past the first), if it
     /// has one.
+    ///
+    /// One save at a time (they share a temporary file); the cache counts as saved only once the
+    /// file is written, and only if no pipeline was built after its data was read.
     pub(crate) fn save_pipeline_cache(&self) -> Result<()> {
+        let _saving = lock(&self.save_lock);
         let Some(path) = lock(&self.cache_path).clone() else {
             return Ok(());
         };
-        let data = {
+        let (data, built) = {
             let mut pipes = lock(&self.pipes);
             // SAFETY: the cache is used under the pipes lock.
             let data = unsafe { self.device.get_pipeline_cache_data(pipes.cache) }
                 .map_err(|e| vk_error("reading the pipeline cache", e))?;
-            pipes.dirty = false;
+            // A failed write is not tried again before the interval either.
             pipes.last_save = Some(std::time::Instant::now());
-            data
+            (data, pipes.built)
         };
-        if data.len() < 32 || data[..32] != self.cache_header {
-            return Ok(());
+        // A driver that keeps no cache (lavapipe's bare header) has nothing to write.
+        if data.len() >= 32 && data[..32] == self.cache_header {
+            let mut tmp = path.clone().into_os_string();
+            tmp.push(format!(".tmp{}", std::process::id()));
+            if let Err(e) = std::fs::write(&tmp, &data).and_then(|_| std::fs::rename(&tmp, &path)) {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(Error::Vulkan(format!("writing {}: {e}", path.display())));
+            }
         }
-        let mut tmp = path.clone().into_os_string();
-        tmp.push(format!(".tmp{}", std::process::id()));
-        std::fs::write(&tmp, &data)
-            .and_then(|_| std::fs::rename(&tmp, &path))
-            .map_err(|e| Error::Vulkan(format!("writing {}: {e}", path.display())))
+        let mut pipes = lock(&self.pipes);
+        if pipes.built == built {
+            pipes.dirty = false;
+        }
+        Ok(())
     }
 }
 
