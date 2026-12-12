@@ -1,7 +1,12 @@
+use crate::backend::{BackendDevice, BackendStorage};
 use crate::layout::LayoutRelation;
 use crate::op::{BackpropOp, Op};
 use crate::tensor::from_storage;
-use crate::{bail, CpuStorage, CudaStorage, Layout, MetalStorage, Result, Shape, Storage, Tensor};
+use crate::vulkan_shared::note_fallback;
+use crate::{
+    bail, CpuStorage, CudaStorage, Layout, MetalStorage, Result, Shape, Storage, Tensor,
+    VulkanStorage,
+};
 use std::sync::Arc;
 
 /// Unary ops that can be defined in user-land.
@@ -31,6 +36,23 @@ pub trait CustomOp1 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a Vulkan device. Note that the storage can use arbitrary
+    /// strides, offsets etc so the associated layout should be used to access it.
+    ///
+    /// The default runs `cpu_fwd` on a copy of the storage on the host and uploads the result,
+    /// counted as a fallback (`candle_core::vulkan::fallback_counts`); an op with a Vulkan kernel
+    /// overrides it.
+    fn vulkan_fwd(
+        &self,
+        storage: &VulkanStorage,
+        layout: &Layout,
+    ) -> Result<(VulkanStorage, Shape)> {
+        note_fallback(self.name());
+        let cpu = storage.to_cpu_storage()?;
+        let (out, shape) = self.cpu_fwd(&cpu, layout)?;
+        Ok((storage.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 
     /// This function takes as argument the argument `arg` used in the forward pass, the result
@@ -80,6 +102,23 @@ pub trait CustomOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a Vulkan device. The default runs `cpu_fwd` on copies of the
+    /// storages on the host and uploads the result, counted as a fallback; an op with a Vulkan
+    /// kernel overrides it.
+    fn vulkan_fwd(
+        &self,
+        s1: &VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+    ) -> Result<(VulkanStorage, Shape)> {
+        note_fallback(self.name());
+        let c1 = s1.to_cpu_storage()?;
+        let c2 = s2.to_cpu_storage()?;
+        let (out, shape) = self.cpu_fwd(&c1, l1, &c2, l2)?;
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 
     fn bwd(
@@ -138,6 +177,27 @@ pub trait CustomOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a Vulkan device. The default runs `cpu_fwd` on copies of the
+    /// storages on the host and uploads the result, counted as a fallback; an op with a Vulkan
+    /// kernel overrides it.
+    #[allow(clippy::too_many_arguments)]
+    fn vulkan_fwd(
+        &self,
+        s1: &VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+        s3: &VulkanStorage,
+        l3: &Layout,
+    ) -> Result<(VulkanStorage, Shape)> {
+        note_fallback(self.name());
+        let c1 = s1.to_cpu_storage()?;
+        let c2 = s2.to_cpu_storage()?;
+        let c3 = s3.to_cpu_storage()?;
+        let (out, shape) = self.cpu_fwd(&c1, l1, &c2, l2, &c3, l3)?;
+        Ok((s1.device().storage_from_cpu_storage_owned(out)?, shape))
     }
 
     fn bwd(
@@ -271,6 +331,15 @@ pub trait InplaceOp1 {
             format!("no metal implementation for {}", self.name()).into(),
         ))
     }
+
+    /// The forward pass, as run on a Vulkan device. The default runs `cpu_fwd` on a copy of the
+    /// storage on the host and writes the result back in place, counted as a fallback.
+    fn vulkan_fwd(&self, storage: &mut VulkanStorage, layout: &Layout) -> Result<()> {
+        note_fallback(self.name());
+        let mut cpu = storage.to_cpu_storage()?;
+        self.cpu_fwd(&mut cpu, layout)?;
+        storage.overwrite_from_cpu(&cpu)
+    }
 }
 
 /// In-place ops that can be defined in user-land.
@@ -342,6 +411,55 @@ pub trait InplaceOpN<const N: usize> {
     ) -> Result<()> {
         let _ = (dst, dst_l, srcs);
         bail!("no aliased metal implementation for {}", self.name())
+    }
+
+    /// The default runs `cpu_fwd` on copies on the host and writes the result back in place,
+    /// counted as a fallback.
+    fn vulkan_fwd(
+        &self,
+        dst: &mut VulkanStorage,
+        dst_l: &Layout,
+        srcs: [(&VulkanStorage, &Layout); N],
+    ) -> Result<()> {
+        note_fallback(self.name());
+        let mut cpu_dst = dst.to_cpu_storage()?;
+        let mut cpu_srcs = Vec::with_capacity(N);
+        for (s, _) in srcs.iter() {
+            cpu_srcs.push(s.to_cpu_storage()?);
+        }
+        let cpu_srcs_l: [(&CpuStorage, &Layout); N] =
+            std::array::from_fn(|i| (&cpu_srcs[i], srcs[i].1));
+        self.cpu_fwd(&mut cpu_dst, dst_l, cpu_srcs_l)?;
+        dst.overwrite_from_cpu(&cpu_dst)
+    }
+
+    /// The default runs `cpu_fwd_aliased` on copies on the host and writes the result back in
+    /// place, counted as a fallback.
+    fn vulkan_fwd_aliased(
+        &self,
+        dst: &mut VulkanStorage,
+        dst_l: &Layout,
+        srcs: [(Src<'_, VulkanStorage>, &Layout); N],
+    ) -> Result<()> {
+        note_fallback(self.name());
+        let mut cpu_dst = dst.to_cpu_storage()?;
+        let mut cpu_srcs = Vec::with_capacity(N);
+        for (s, _) in srcs.iter() {
+            cpu_srcs.push(match s {
+                Src::Distinct(s) => Some(s.to_cpu_storage()?),
+                Src::Aliased(_) => None,
+            });
+        }
+        let cpu_srcs_l: [(Src<'_, CpuStorage>, &Layout); N] = std::array::from_fn(|i| {
+            let s = match (&srcs[i].0, &cpu_srcs[i]) {
+                (Src::Aliased(rel), _) => Src::Aliased(*rel),
+                (Src::Distinct(_), Some(c)) => Src::Distinct(c),
+                (Src::Distinct(_), None) => unreachable!("every distinct source was copied"),
+            };
+            (s, srcs[i].1)
+        });
+        self.cpu_fwd_aliased(&mut cpu_dst, dst_l, cpu_srcs_l)?;
+        dst.overwrite_from_cpu(&cpu_dst)
     }
 }
 
@@ -428,6 +546,7 @@ impl<C: InplaceOp1> InplaceOpN<0> for C {
     forward_op1!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op1!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op1!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    forward_op1!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
 
 macro_rules! forward_op2 {
@@ -467,6 +586,7 @@ impl<C: InplaceOp2> InplaceOpN<1> for C {
     forward_op2!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op2!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op2!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    forward_op2!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
 
 pub trait InplaceOp2 {
@@ -505,6 +625,22 @@ pub trait InplaceOp2 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a Vulkan device. The default runs `cpu_fwd` on copies on the
+    /// host and writes the result back in place, counted as a fallback.
+    fn vulkan_fwd(
+        &self,
+        s1: &mut VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        note_fallback(self.name());
+        let mut c1 = s1.to_cpu_storage()?;
+        let c2 = s2.to_cpu_storage()?;
+        self.cpu_fwd(&mut c1, l1, &c2, l2)?;
+        s1.overwrite_from_cpu(&c1)
     }
 }
 
@@ -547,6 +683,7 @@ impl<C: InplaceOp3> InplaceOpN<2> for C {
     forward_op3!(cpu_fwd, cpu_fwd_aliased, CpuStorage);
     forward_op3!(cuda_fwd, cuda_fwd_aliased, CudaStorage);
     forward_op3!(metal_fwd, metal_fwd_aliased, MetalStorage);
+    forward_op3!(vulkan_fwd, vulkan_fwd_aliased, VulkanStorage);
 }
 
 pub trait InplaceOp3 {
@@ -594,6 +731,26 @@ pub trait InplaceOp3 {
         Err(crate::Error::Metal(
             format!("no metal implementation for {}", self.name()).into(),
         ))
+    }
+
+    /// The forward pass, as run on a Vulkan device. The default runs `cpu_fwd` on copies on the
+    /// host and writes the result back in place, counted as a fallback.
+    #[allow(clippy::too_many_arguments)]
+    fn vulkan_fwd(
+        &self,
+        s1: &mut VulkanStorage,
+        l1: &Layout,
+        s2: &VulkanStorage,
+        l2: &Layout,
+        s3: &VulkanStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        note_fallback(self.name());
+        let mut c1 = s1.to_cpu_storage()?;
+        let c2 = s2.to_cpu_storage()?;
+        let c3 = s3.to_cpu_storage()?;
+        self.cpu_fwd(&mut c1, l1, &c2, l2, &c3, l3)?;
+        s1.overwrite_from_cpu(&c1)
     }
 }
 

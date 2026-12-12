@@ -14,6 +14,8 @@ accelerate-src = { workspace = true, optional = true }
 byteorder = { workspace = true }
 candle-kernels = { workspace = true, optional = true }
 candle-metal-kernels = { workspace = true, optional = true }
+candle-vulkan-kernels = { workspace = true, optional = true }
+ash = { version = "0.38", default-features = false, features = ["loaded", "std"], optional = true }
 objc2-metal = { workspace = true, optional = true }
 objc2-foundation = { workspace = true, optional = true }
 cudarc = { workspace = true, optional = true }
@@ -36,6 +38,7 @@ yoke = { workspace = true }
 zerocopy = { workspace = true }
 zip = { workspace = true }
 parking_lot = "0.12.5"
+tracing = { workspace = true, optional = true }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 tokenizers = { workspace = true, features = ["fancy-regex"] }
 
@@ -58,6 +61,7 @@ metal = [
     "dep:candle-metal-kernels",
 ]
 metal-debug-labels = ["metal", "candle-metal-kernels/debug-labels"]
+vulkan = ["dep:ash", "dep:candle-vulkan-kernels", "dep:tracing"]
 
 [[bench]]
 name = "bench_main"

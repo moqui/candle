@@ -21,7 +21,30 @@ macro_rules! test_device {
         fn $test_metal() -> Result<()> {
             $fn_name(&Device::new_metal(0)?)
         }
+
+        // The Vulkan variant goes in a module named after the test (`<name>::vulkan`), as the macro
+        // takes no name for it.
+        #[cfg(feature = "vulkan")]
+        mod $fn_name {
+            #[test]
+            fn vulkan() -> std::result::Result<(), String> {
+                let device = $crate::test_utils::vulkan_test_device().map_err(|e| e.to_string())?;
+                super::$fn_name(&device).map_err(|e| e.to_string())
+            }
+        }
     };
+}
+
+/// The Vulkan device the tests run on: `CANDLE_VULKAN_DEVICE` (an ordinal of
+/// [`crate::vulkan::list_devices`]), else the first.
+pub fn vulkan_test_device() -> Result<crate::Device> {
+    let ordinal = match std::env::var("CANDLE_VULKAN_DEVICE") {
+        Ok(v) => v.parse().map_err(|_| {
+            crate::Error::Msg(format!("CANDLE_VULKAN_DEVICE={v} is not an ordinal"))
+        })?,
+        Err(_) => 0,
+    };
+    crate::Device::new_vulkan(ordinal)
 }
 
 pub fn assert_tensor_eq(t1: &Tensor, t2: &Tensor) -> Result<()> {

@@ -1,0 +1,1199 @@
+//! The Vulkan device: the instance and the device list, the logical device and its queue, command
+//! recording and submission, the pipelines and their on-disk cache, and the copies to and from the
+//! host.
+//!
+//! Ops are recorded into one command buffer, with a barrier before each, and submitted at a sync
+//! point: a read to the host, [`DeviceInner::wait_idle`] (`synchronize`), or every [`SUBMIT_EVERY`]
+//! commands. Each submission is a batch with a serial; a buffer dropped while a batch that may use
+//! it is pending goes back to the allocator only once that batch's fence has signaled.
+
+use super::memory::{Allocator, MemKind, Range};
+use crate::vulkan_shared::{VulkanDeviceInfo, VulkanDeviceType};
+use crate::{Error, Result};
+use ash::vk;
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+
+/// Commands recorded before a batch is submitted without waiting for a sync point.
+const SUBMIT_EVERY: u32 = 128;
+/// Descriptor sets in each descriptor pool.
+const SETS_PER_POOL: u32 = 256;
+/// The most storage buffers a kernel binds.
+const MAX_BINDINGS: usize = 4;
+/// The push constant block every pipeline layout declares, in bytes (the least any device offers).
+pub(crate) const PUSH_BYTES: usize = 128;
+/// The size of the staging pieces large copies to and from the host go through.
+const STAGING_CHUNK: u64 = 16 << 20;
+/// The environment variable naming the pipeline cache file.
+const PIPELINE_CACHE_ENV: &str = "CANDLE_VULKAN_PIPELINE_CACHE";
+
+pub(crate) fn vk_error(what: &str, e: vk::Result) -> Error {
+    Error::Vulkan(format!("{what}: {e}"))
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+// -------------------------------------------------------------------------------------------------
+// The instance and the device list.
+
+struct Instance {
+    _entry: ash::Entry,
+    instance: ash::Instance,
+    /// The usable physical devices in ordinal order.
+    devices: Vec<(vk::PhysicalDevice, VulkanDeviceInfo)>,
+}
+
+static INSTANCE: OnceLock<std::result::Result<Instance, String>> = OnceLock::new();
+
+fn type_rank(t: VulkanDeviceType) -> u32 {
+    match t {
+        VulkanDeviceType::DiscreteGpu => 0,
+        VulkanDeviceType::IntegratedGpu => 1,
+        VulkanDeviceType::VirtualGpu => 2,
+        VulkanDeviceType::Other => 3,
+        VulkanDeviceType::Cpu => 4,
+    }
+}
+
+fn create_instance() -> std::result::Result<Instance, String> {
+    // SAFETY: opens the Vulkan loader library; its initialization has no other preconditions.
+    let entry = unsafe { ash::Entry::load() }.map_err(|e| format!("loading Vulkan: {e}"))?;
+    let app = vk::ApplicationInfo::default()
+        .application_name(c"candle")
+        .engine_name(c"candle")
+        .api_version(vk::API_VERSION_1_3);
+    let mut layers = Vec::new();
+    if std::env::var_os("CANDLE_VULKAN_VALIDATION").is_some_and(|v| v != "0") {
+        let validation = c"VK_LAYER_KHRONOS_validation";
+        // SAFETY: a plain query of the loader.
+        let available = unsafe { entry.enumerate_instance_layer_properties() }.unwrap_or_default();
+        if available
+            .iter()
+            .any(|l| l.layer_name_as_c_str().is_ok_and(|n| n == validation))
+        {
+            layers.push(validation.as_ptr());
+        }
+    }
+    let info = vk::InstanceCreateInfo::default()
+        .application_info(&app)
+        .enabled_layer_names(&layers);
+    // SAFETY: the create info and the strings it points to outlive the call.
+    let instance = unsafe { entry.create_instance(&info, None) }
+        .map_err(|e| format!("creating a Vulkan instance: {e}"))?;
+    // SAFETY: the instance is valid.
+    let physical = unsafe { instance.enumerate_physical_devices() }
+        .map_err(|e| format!("listing the Vulkan devices: {e}"))?;
+    let mut devices = Vec::new();
+    for pd in physical {
+        // SAFETY: pd was returned by this instance.
+        let props = unsafe { instance.get_physical_device_properties(pd) };
+        let version = props.api_version;
+        if vk::api_version_major(version) == 1 && vk::api_version_minor(version) < 2 {
+            // The shaders are SPIR-V 1.5, for Vulkan 1.2.
+            continue;
+        }
+        let mut props12 = vk::PhysicalDeviceVulkan12Properties::default();
+        {
+            let mut props2 = vk::PhysicalDeviceProperties2::default().push_next(&mut props12);
+            // SAFETY: pd is a Vulkan 1.2 device of this instance; the chain outlives the call.
+            unsafe { instance.get_physical_device_properties2(pd, &mut props2) };
+        }
+        // SAFETY: pd was returned by this instance.
+        let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
+        let memory = mem
+            .memory_heaps_as_slice()
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .map(|h| h.size)
+            .max()
+            .unwrap_or(0);
+        let device_type = match props.device_type {
+            vk::PhysicalDeviceType::DISCRETE_GPU => VulkanDeviceType::DiscreteGpu,
+            vk::PhysicalDeviceType::INTEGRATED_GPU => VulkanDeviceType::IntegratedGpu,
+            vk::PhysicalDeviceType::VIRTUAL_GPU => VulkanDeviceType::VirtualGpu,
+            vk::PhysicalDeviceType::CPU => VulkanDeviceType::Cpu,
+            _ => VulkanDeviceType::Other,
+        };
+        let name = props
+            .device_name_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let driver = props12
+            .driver_name_as_c_str()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        devices.push((
+            pd,
+            VulkanDeviceInfo {
+                ordinal: 0,
+                name,
+                vendor_id: props.vendor_id,
+                device_id: props.device_id,
+                device_type,
+                driver,
+                api_version: (
+                    vk::api_version_major(version),
+                    vk::api_version_minor(version),
+                    vk::api_version_patch(version),
+                ),
+                memory,
+            },
+        ));
+    }
+    devices.sort_by_key(|(_, info)| type_rank(info.device_type));
+    for (i, (_, info)) in devices.iter_mut().enumerate() {
+        info.ordinal = i;
+    }
+    Ok(Instance {
+        _entry: entry,
+        instance,
+        devices,
+    })
+}
+
+fn instance() -> Result<&'static Instance> {
+    INSTANCE
+        .get_or_init(create_instance)
+        .as_ref()
+        .map_err(|e| Error::Vulkan(e.clone()))
+}
+
+/// The Vulkan devices of this machine (of Vulkan 1.2 or later), in ordinal order: discrete GPUs,
+/// then integrated, virtual and other GPUs, then software devices such as lavapipe, each group in
+/// the driver's order.
+pub fn list_devices() -> Result<Vec<VulkanDeviceInfo>> {
+    Ok(instance()?.devices.iter().map(|(_, i)| i.clone()).collect())
+}
+
+// -------------------------------------------------------------------------------------------------
+// The device.
+
+/// What the device offers the kernels.
+#[derive(Debug, Clone)]
+pub(crate) struct Caps {
+    pub(crate) int64: bool,
+    pub(crate) storage8: bool,
+    pub(crate) storage16: bool,
+    pub(crate) subgroup_arithmetic: bool,
+    /// The subgroup size to require of the subgroup kernels, where the device lets it be set.
+    pub(crate) required_subgroup_size: Option<u32>,
+    pub(crate) full_subgroups: bool,
+    pub(crate) max_groups_x: u32,
+    pub(crate) max_storage_range: u64,
+}
+
+impl Caps {
+    fn supports(&self, needs: u32) -> bool {
+        use candle_vulkan_kernels as k;
+        (needs & k::NEEDS_8BIT == 0 || self.storage8)
+            && (needs & k::NEEDS_16BIT == 0 || self.storage16)
+            && (needs & k::NEEDS_INT64 == 0 || self.int64)
+            && (needs & k::NEEDS_SUBGROUP_ARITHMETIC == 0 || self.subgroup_arithmetic)
+    }
+}
+
+struct Batch {
+    serial: u64,
+    cmd: vk::CommandBuffer,
+    fence: vk::Fence,
+    pools: Vec<vk::DescriptorPool>,
+    sets_left: u32,
+    commands: u32,
+    /// Buffers the batch's commands use that nothing else holds (staging), freed when it completes.
+    keep: Vec<Buffer>,
+}
+
+struct Exec {
+    cmd_pool: vk::CommandPool,
+    spare_cmds: Vec<vk::CommandBuffer>,
+    spare_fences: Vec<vk::Fence>,
+    spare_pools: Vec<vk::DescriptorPool>,
+    current: Option<Batch>,
+    in_flight: VecDeque<Batch>,
+}
+
+struct Pipelines {
+    cache: vk::PipelineCache,
+    modules: HashMap<&'static str, vk::ShaderModule>,
+    pipelines: HashMap<(&'static str, u32), vk::Pipeline>,
+    /// Pipelines were created since the cache was last saved.
+    dirty: bool,
+    last_save: Option<std::time::Instant>,
+}
+
+pub(crate) struct DeviceInner {
+    pub(crate) info: VulkanDeviceInfo,
+    pub(crate) caps: Caps,
+    /// Device memory is host-visible: tensors are written and read in place, without staging.
+    pub(crate) uma: bool,
+    device: ash::Device,
+    queue: vk::Queue,
+    set_layouts: Vec<vk::DescriptorSetLayout>,
+    pipeline_layouts: Vec<vk::PipelineLayout>,
+    alloc: Mutex<Allocator>,
+    exec: Mutex<Exec>,
+    pipes: Mutex<Pipelines>,
+    /// The serial of the batch being recorded (or the next one).
+    recording: AtomicU64,
+    /// The current batch has commands.
+    nonempty: AtomicBool,
+    /// The serial of the last batch submitted.
+    submitted: AtomicU64,
+    /// The serial of the last batch known complete.
+    completed: AtomicU64,
+    cache_path: Option<PathBuf>,
+    cache_header: [u8; 32],
+    pub(crate) rng: Mutex<(u64, rand::rngs::StdRng)>,
+}
+
+// SAFETY: the Vulkan handles are identifiers whose use the mutexes order (the queue and the command
+// pool under `exec`, the pipeline cache under `pipes`); ash::Device is Send and Sync.
+unsafe impl Send for DeviceInner {}
+// SAFETY: as for Send.
+unsafe impl Sync for DeviceInner {}
+
+static DEVICES: Mutex<BTreeMap<usize, Arc<DeviceInner>>> = Mutex::new(BTreeMap::new());
+
+/// The device of this ordinal, created on first use and shared after.
+pub(crate) fn device(ordinal: usize) -> Result<Arc<DeviceInner>> {
+    let mut devices = lock(&DEVICES);
+    if let Some(d) = devices.get(&ordinal) {
+        return Ok(d.clone());
+    }
+    let inst = instance()?;
+    let Some((pd, info)) = inst.devices.get(ordinal) else {
+        return Err(Error::Vulkan(format!(
+            "no Vulkan device {ordinal}: there are {}",
+            inst.devices.len()
+        )));
+    };
+    let d = Arc::new(DeviceInner::new(&inst.instance, *pd, info.clone())?);
+    devices.insert(ordinal, d.clone());
+    Ok(d)
+}
+
+fn pick_memory_type(
+    mem: &vk::PhysicalDeviceMemoryProperties,
+    type_bits: u32,
+    wanted: &[vk::MemoryPropertyFlags],
+) -> Option<u32> {
+    for flags in wanted {
+        for (i, t) in mem.memory_types_as_slice().iter().enumerate() {
+            if type_bits & (1 << i) != 0 && t.property_flags.contains(*flags) {
+                return Some(i as u32);
+            }
+        }
+    }
+    None
+}
+
+impl DeviceInner {
+    fn new(
+        instance: &ash::Instance,
+        pd: vk::PhysicalDevice,
+        info: VulkanDeviceInfo,
+    ) -> Result<Self> {
+        let api13 = info.api_version >= (1, 3, 0);
+        // What the device has.
+        let mut f11 = vk::PhysicalDeviceVulkan11Features::default();
+        let mut f12 = vk::PhysicalDeviceVulkan12Features::default();
+        let mut f13 = vk::PhysicalDeviceVulkan13Features::default();
+        let base = {
+            let mut f2 = vk::PhysicalDeviceFeatures2::default()
+                .push_next(&mut f11)
+                .push_next(&mut f12);
+            if api13 {
+                f2 = f2.push_next(&mut f13);
+            }
+            // SAFETY: pd is a Vulkan 1.2 device of this instance; the chain outlives the call.
+            unsafe { instance.get_physical_device_features2(pd, &mut f2) };
+            f2.features
+        };
+        let mut p11 = vk::PhysicalDeviceVulkan11Properties::default();
+        let mut p13 = vk::PhysicalDeviceVulkan13Properties::default();
+        let props = {
+            let mut p2 = vk::PhysicalDeviceProperties2::default().push_next(&mut p11);
+            if api13 {
+                p2 = p2.push_next(&mut p13);
+            }
+            // SAFETY: as above.
+            unsafe { instance.get_physical_device_properties2(pd, &mut p2) };
+            p2.properties
+        };
+        let limits = props.limits;
+        let compute_subgroups = p11
+            .subgroup_supported_stages
+            .contains(vk::ShaderStageFlags::COMPUTE);
+        let size_control = api13
+            && f13.subgroup_size_control == vk::TRUE
+            && p13
+                .required_subgroup_size_stages
+                .contains(vk::ShaderStageFlags::COMPUTE);
+        let full_subgroups = api13 && f13.compute_full_subgroups == vk::TRUE;
+        let caps = Caps {
+            int64: base.shader_int64 == vk::TRUE,
+            storage8: f12.storage_buffer8_bit_access == vk::TRUE,
+            storage16: f11.storage_buffer16_bit_access == vk::TRUE,
+            subgroup_arithmetic: compute_subgroups
+                && p11.subgroup_supported_operations.contains(
+                    vk::SubgroupFeatureFlags::BASIC | vk::SubgroupFeatureFlags::ARITHMETIC,
+                ),
+            // The largest size fills the most of a workgroup of 256 with whole subgroups (wave64 on
+            // AMD).
+            required_subgroup_size: (size_control && p13.max_subgroup_size <= 128)
+                .then_some(p13.max_subgroup_size),
+            full_subgroups,
+            max_groups_x: limits.max_compute_work_group_count[0].min(65535),
+            max_storage_range: limits.max_storage_buffer_range as u64,
+        };
+
+        // SAFETY: pd belongs to this instance.
+        let families = unsafe { instance.get_physical_device_queue_family_properties(pd) };
+        let family = families
+            .iter()
+            .position(|f| f.queue_flags.contains(vk::QueueFlags::COMPUTE))
+            .ok_or_else(|| Error::Vulkan(format!("{}: no compute queue", info.name)))?
+            as u32;
+
+        // What we turn on.
+        let mut e11 = vk::PhysicalDeviceVulkan11Features::default()
+            .storage_buffer16_bit_access(caps.storage16);
+        let mut e12 =
+            vk::PhysicalDeviceVulkan12Features::default().storage_buffer8_bit_access(caps.storage8);
+        let mut e13 = vk::PhysicalDeviceVulkan13Features::default()
+            .subgroup_size_control(size_control)
+            .compute_full_subgroups(full_subgroups);
+        let enabled = vk::PhysicalDeviceFeatures::default().shader_int64(caps.int64);
+        let mut e2 = vk::PhysicalDeviceFeatures2::default()
+            .features(enabled)
+            .push_next(&mut e11)
+            .push_next(&mut e12);
+        if api13 {
+            e2 = e2.push_next(&mut e13);
+        }
+        let priorities = [1.0f32];
+        let queues = [vk::DeviceQueueCreateInfo::default()
+            .queue_family_index(family)
+            .queue_priorities(&priorities)];
+        let create = vk::DeviceCreateInfo::default()
+            .queue_create_infos(&queues)
+            .push_next(&mut e2);
+        // SAFETY: every feature turned on was reported by the device; the create info outlives the
+        // call.
+        let device = unsafe { instance.create_device(pd, &create, None) }
+            .map_err(|e| vk_error("creating the Vulkan device", e))?;
+        // SAFETY: the family and index were requested above.
+        let queue = unsafe { device.get_device_queue(family, 0) };
+
+        // Memory: device-local for tensors, host-visible for staging; a device that shares memory
+        // with the CPU (an integrated GPU, lavapipe) keeps tensors in host-visible device memory
+        // and needs no staging. SAFETY: pd belongs to this instance.
+        let mem = unsafe { instance.get_physical_device_memory_properties(pd) };
+        let probe_info = vk::BufferCreateInfo::default()
+            .size(4096)
+            .usage(
+                vk::BufferUsageFlags::STORAGE_BUFFER
+                    | vk::BufferUsageFlags::TRANSFER_SRC
+                    | vk::BufferUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE);
+        // SAFETY: a valid device and create info; the probe is destroyed right after its query.
+        let type_bits = unsafe {
+            let probe = device
+                .create_buffer(&probe_info, None)
+                .map_err(|e| vk_error("creating a buffer", e))?;
+            let req = device.get_buffer_memory_requirements(probe);
+            device.destroy_buffer(probe, None);
+            req.memory_type_bits
+        };
+        use vk::MemoryPropertyFlags as M;
+        let shared = matches!(
+            info.device_type,
+            VulkanDeviceType::IntegratedGpu | VulkanDeviceType::Cpu
+        );
+        let uma_type = if shared {
+            pick_memory_type(
+                &mem,
+                type_bits,
+                &[
+                    M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
+                    M::DEVICE_LOCAL | M::HOST_VISIBLE | M::HOST_COHERENT,
+                ],
+            )
+        } else {
+            None
+        };
+        let staging_type = pick_memory_type(
+            &mem,
+            type_bits,
+            &[
+                M::HOST_VISIBLE | M::HOST_COHERENT | M::HOST_CACHED,
+                M::HOST_VISIBLE | M::HOST_COHERENT,
+            ],
+        )
+        .ok_or_else(|| Error::Vulkan(format!("{}: no host-visible memory", info.name)))?;
+        let (device_type, uma) = match uma_type {
+            Some(t) => (t, true),
+            None => (
+                pick_memory_type(&mem, type_bits, &[M::DEVICE_LOCAL, M::empty()])
+                    .ok_or_else(|| Error::Vulkan(format!("{}: no device memory", info.name)))?,
+                false,
+            ),
+        };
+        let alloc = Allocator::new([device_type, staging_type], [uma, true]);
+
+        // Descriptor set and pipeline layouts, by the number of storage buffers.
+        let mut set_layouts = Vec::new();
+        let mut pipeline_layouts = Vec::new();
+        for n in 0..=MAX_BINDINGS {
+            let bindings: Vec<_> = (0..n as u32)
+                .map(|i| {
+                    vk::DescriptorSetLayoutBinding::default()
+                        .binding(i)
+                        .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                        .descriptor_count(1)
+                        .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                })
+                .collect();
+            let info = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+            // SAFETY: a valid device and create info.
+            let set_layout = unsafe { device.create_descriptor_set_layout(&info, None) }
+                .map_err(|e| vk_error("creating a descriptor set layout", e))?;
+            let ranges = [vk::PushConstantRange::default()
+                .stage_flags(vk::ShaderStageFlags::COMPUTE)
+                .offset(0)
+                .size(PUSH_BYTES as u32)];
+            let set_layouts_one = [set_layout];
+            let info = vk::PipelineLayoutCreateInfo::default()
+                .set_layouts(&set_layouts_one)
+                .push_constant_ranges(&ranges);
+            // SAFETY: a valid device and create info.
+            let layout = unsafe { device.create_pipeline_layout(&info, None) }
+                .map_err(|e| vk_error("creating a pipeline layout", e))?;
+            set_layouts.push(set_layout);
+            pipeline_layouts.push(layout);
+        }
+
+        // The pipeline cache, from its file where one is named and was written by this device and
+        // driver.
+        let mut cache_header = [0u8; 32];
+        cache_header[0..4].copy_from_slice(&32u32.to_le_bytes());
+        cache_header[4..8].copy_from_slice(&1u32.to_le_bytes());
+        cache_header[8..12].copy_from_slice(&props.vendor_id.to_le_bytes());
+        cache_header[12..16].copy_from_slice(&props.device_id.to_le_bytes());
+        cache_header[16..32].copy_from_slice(&props.pipeline_cache_uuid);
+        let cache_path = std::env::var_os(PIPELINE_CACHE_ENV)
+            .filter(|p| !p.is_empty())
+            .map(|p| {
+                let mut p = PathBuf::from(p);
+                if info.ordinal > 0 {
+                    let mut name = p.file_name().unwrap_or_default().to_os_string();
+                    name.push(format!(".{}", info.ordinal));
+                    p.set_file_name(name);
+                }
+                p
+            });
+        let initial = cache_path
+            .as_ref()
+            .and_then(|p| std::fs::read(p).ok())
+            .filter(|d| d.len() >= 32 && d[..32] == cache_header)
+            .unwrap_or_default();
+        let cache_info = vk::PipelineCacheCreateInfo::default().initial_data(&initial);
+        // SAFETY: the initial data is this device's own cache data (its header checked above), or
+        // empty.
+        let cache = unsafe { device.create_pipeline_cache(&cache_info, None) }
+            .map_err(|e| vk_error("creating a pipeline cache", e))?;
+
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(family)
+            .flags(vk::CommandPoolCreateFlags::RESET_COMMAND_BUFFER);
+        // SAFETY: a valid device and create info.
+        let cmd_pool = unsafe { device.create_command_pool(&pool_info, None) }
+            .map_err(|e| vk_error("creating a command pool", e))?;
+
+        let seed: u64 = rand::random();
+        use rand::SeedableRng;
+        Ok(Self {
+            info,
+            caps,
+            uma,
+            device,
+            queue,
+            set_layouts,
+            pipeline_layouts,
+            alloc: Mutex::new(alloc),
+            exec: Mutex::new(Exec {
+                cmd_pool,
+                spare_cmds: Vec::new(),
+                spare_fences: Vec::new(),
+                spare_pools: Vec::new(),
+                current: None,
+                in_flight: VecDeque::new(),
+            }),
+            pipes: Mutex::new(Pipelines {
+                cache,
+                modules: HashMap::new(),
+                pipelines: HashMap::new(),
+                dirty: false,
+                last_save: None,
+            }),
+            recording: AtomicU64::new(1),
+            nonempty: AtomicBool::new(false),
+            submitted: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            cache_path,
+            cache_header,
+            rng: Mutex::new((seed, rand::rngs::StdRng::seed_from_u64(seed))),
+        })
+    }
+
+    /// The kernel of this name, where the device can run it.
+    pub(crate) fn kernel(&self, name: &str) -> Option<&'static candle_vulkan_kernels::Kernel> {
+        candle_vulkan_kernels::get(name).filter(|k| self.caps.supports(k.needs))
+    }
+
+    // -- Memory -----------------------------------------------------------------------------------
+
+    /// A buffer of at least `size` bytes.
+    pub(crate) fn alloc(self: &Arc<Self>, kind: MemKind, size: u64) -> Result<Buffer> {
+        if size > self.caps.max_storage_range {
+            return Err(Error::Vulkan(format!(
+                "a buffer of {size} bytes is past the device's largest storage buffer ({})",
+                self.caps.max_storage_range
+            )));
+        }
+        for attempt in 0..3 {
+            let result = {
+                let mut a = lock(&self.alloc);
+                a.collect(&self.device, self.completed.load(Ordering::SeqCst));
+                a.alloc(&self.device, kind, size)
+            };
+            match result {
+                Ok(range) => {
+                    return Ok(Buffer {
+                        range: Some(range),
+                        device: self.clone(),
+                    })
+                }
+                Err(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY | vk::Result::ERROR_OUT_OF_HOST_MEMORY,
+                ) if attempt < 2 => {
+                    // Free what pending work holds, then the kept blocks, and try again.
+                    self.wait_idle()?;
+                    lock(&self.alloc).trim(&self.device);
+                }
+                Err(e) => return Err(vk_error("allocating device memory", e)),
+            }
+        }
+        unreachable!("the last attempt returns")
+    }
+
+    /// Returns a range to the allocator once no pending batch can use it.
+    fn release(&self, range: Range) {
+        let tag = if self.nonempty.load(Ordering::SeqCst) {
+            self.recording.load(Ordering::SeqCst)
+        } else {
+            self.submitted.load(Ordering::SeqCst)
+        };
+        let completed = self.completed.load(Ordering::SeqCst);
+        let mut a = lock(&self.alloc);
+        if tag <= completed {
+            a.free(&self.device, range);
+        } else {
+            a.release(tag, range);
+        }
+    }
+
+    /// Bytes held in device memory blocks (in use or kept for reuse).
+    pub(crate) fn reserved_bytes(&self) -> u64 {
+        lock(&self.alloc).reserved[MemKind::Device as usize]
+    }
+
+    // -- Recording --------------------------------------------------------------------------------
+
+    fn begin(&self, exec: &mut Exec) -> Result<()> {
+        if exec.current.is_some() {
+            return Ok(());
+        }
+        let cmd = match exec.spare_cmds.pop() {
+            Some(c) => c,
+            None => {
+                let info = vk::CommandBufferAllocateInfo::default()
+                    .command_pool(exec.cmd_pool)
+                    .level(vk::CommandBufferLevel::PRIMARY)
+                    .command_buffer_count(1);
+                // SAFETY: the pool belongs to this device and is used under the exec lock.
+                unsafe { self.device.allocate_command_buffers(&info) }
+                    .map_err(|e| vk_error("allocating a command buffer", e))?[0]
+            }
+        };
+        let begin = vk::CommandBufferBeginInfo::default()
+            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT);
+        // SAFETY: the command buffer is in the initial state (new, or reset when its batch was
+        // retired).
+        unsafe { self.device.begin_command_buffer(cmd, &begin) }
+            .map_err(|e| vk_error("beginning a command buffer", e))?;
+        exec.current = Some(Batch {
+            serial: self.recording.load(Ordering::SeqCst),
+            cmd,
+            fence: vk::Fence::null(),
+            pools: Vec::new(),
+            sets_left: 0,
+            commands: 0,
+            keep: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Orders the next command after every earlier one (in this batch and in earlier submissions).
+    fn barrier(&self, cmd: vk::CommandBuffer) {
+        let barrier = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(
+                vk::AccessFlags::SHADER_READ
+                    | vk::AccessFlags::SHADER_WRITE
+                    | vk::AccessFlags::TRANSFER_READ
+                    | vk::AccessFlags::TRANSFER_WRITE,
+            );
+        let stages = vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER;
+        // SAFETY: cmd is recording, under the exec lock.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                cmd,
+                stages,
+                stages,
+                vk::DependencyFlags::empty(),
+                &[barrier],
+                &[],
+                &[],
+            )
+        };
+    }
+
+    /// Counts a recorded command, submitting the batch when it is long.
+    fn recorded(&self, exec: &mut Exec) -> Result<()> {
+        self.nonempty.store(true, Ordering::SeqCst);
+        let batch = exec.current.as_mut().expect("a batch is recording");
+        batch.commands += 1;
+        if batch.commands >= SUBMIT_EVERY {
+            self.submit(exec)?;
+        }
+        Ok(())
+    }
+
+    fn descriptor_set(&self, exec: &mut Exec, n: usize) -> Result<vk::DescriptorSet> {
+        let batch = exec.current.as_mut().expect("a batch is recording");
+        if batch.sets_left == 0 {
+            let pool = match exec.spare_pools.pop() {
+                Some(p) => p,
+                None => {
+                    let sizes = [vk::DescriptorPoolSize {
+                        ty: vk::DescriptorType::STORAGE_BUFFER,
+                        descriptor_count: SETS_PER_POOL * MAX_BINDINGS as u32,
+                    }];
+                    let info = vk::DescriptorPoolCreateInfo::default()
+                        .max_sets(SETS_PER_POOL)
+                        .pool_sizes(&sizes);
+                    // SAFETY: a valid device and create info.
+                    unsafe { self.device.create_descriptor_pool(&info, None) }
+                        .map_err(|e| vk_error("creating a descriptor pool", e))?
+                }
+            };
+            batch.pools.push(pool);
+            batch.sets_left = SETS_PER_POOL;
+        }
+        batch.sets_left -= 1;
+        let pool = *batch.pools.last().expect("a pool was just added");
+        let layouts = [self.set_layouts[n]];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(pool)
+            .set_layouts(&layouts);
+        // SAFETY: the pool has a set left (counted above) and is used under the exec lock.
+        let sets = unsafe { self.device.allocate_descriptor_sets(&info) }
+            .map_err(|e| vk_error("allocating a descriptor set", e))?;
+        Ok(sets[0])
+    }
+
+    /// Records a dispatch of `kernel` (with its specialization constant `spec`) over `groups`
+    /// workgroups, binding `buffers` in order and pushing `push`.
+    pub(crate) fn dispatch(
+        &self,
+        kernel: &'static candle_vulkan_kernels::Kernel,
+        spec: u32,
+        buffers: &[&Buffer],
+        push: &[u32],
+        groups: [u32; 2],
+    ) -> Result<()> {
+        debug_assert!(push.len() * 4 <= PUSH_BYTES);
+        let n = buffers.len();
+        let pipeline = self.pipeline(kernel, spec, n)?;
+        let mut exec = lock(&self.exec);
+        self.begin(&mut exec)?;
+        let set = self.descriptor_set(&mut exec, n)?;
+        let infos: Vec<[vk::DescriptorBufferInfo; 1]> = buffers
+            .iter()
+            .map(|b| {
+                [vk::DescriptorBufferInfo {
+                    buffer: b.vk_buffer(),
+                    offset: b.offset(),
+                    range: b.size(),
+                }]
+            })
+            .collect();
+        let writes: Vec<_> = infos
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                vk::WriteDescriptorSet::default()
+                    .dst_set(set)
+                    .dst_binding(i as u32)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(info)
+            })
+            .collect();
+        let mut bytes = [0u8; PUSH_BYTES];
+        for (i, v) in push.iter().enumerate() {
+            bytes[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
+        let layout = self.pipeline_layouts[n];
+        // SAFETY: the set is fresh and not yet bound; the buffers are live and stay so until the
+        // batch completes (their release waits for it); cmd is recording under the exec lock; the
+        // push block fits the layout's range.
+        unsafe {
+            self.device.update_descriptor_sets(&writes, &[]);
+            self.barrier(cmd);
+            self.device
+                .cmd_bind_pipeline(cmd, vk::PipelineBindPoint::COMPUTE, pipeline);
+            self.device.cmd_bind_descriptor_sets(
+                cmd,
+                vk::PipelineBindPoint::COMPUTE,
+                layout,
+                0,
+                &[set],
+                &[],
+            );
+            self.device.cmd_push_constants(
+                cmd,
+                layout,
+                vk::ShaderStageFlags::COMPUTE,
+                0,
+                &bytes[..push.len().max(1) * 4],
+            );
+            self.device.cmd_dispatch(cmd, groups[0], groups[1], 1);
+        }
+        self.recorded(&mut exec)
+    }
+
+    /// Records a copy of `size` bytes between buffers.
+    pub(crate) fn copy(
+        &self,
+        src: &Buffer,
+        src_offset: u64,
+        dst: &Buffer,
+        dst_offset: u64,
+        size: u64,
+    ) -> Result<()> {
+        if size == 0 {
+            return Ok(());
+        }
+        let mut exec = lock(&self.exec);
+        self.begin(&mut exec)?;
+        let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
+        let region = vk::BufferCopy {
+            src_offset: src.offset() + src_offset,
+            dst_offset: dst.offset() + dst_offset,
+            size,
+        };
+        // SAFETY: both ranges lie in their buffers, which outlive the batch; cmd is recording under
+        // the exec lock.
+        unsafe {
+            self.barrier(cmd);
+            self.device
+                .cmd_copy_buffer(cmd, src.vk_buffer(), dst.vk_buffer(), &[region]);
+        }
+        self.recorded(&mut exec)
+    }
+
+    /// Records the zeroing of a whole buffer.
+    pub(crate) fn zero(&self, dst: &Buffer) -> Result<()> {
+        let mut exec = lock(&self.exec);
+        self.begin(&mut exec)?;
+        let cmd = exec.current.as_ref().expect("a batch is recording").cmd;
+        // SAFETY: ranges are 256-byte aligned and sized, as vkCmdFillBuffer needs; cmd is recording
+        // under the lock.
+        unsafe {
+            self.barrier(cmd);
+            self.device
+                .cmd_fill_buffer(cmd, dst.vk_buffer(), dst.offset(), dst.size(), 0);
+        }
+        self.recorded(&mut exec)
+    }
+
+    /// Keeps a buffer alive until the current batch completes.
+    fn keep(&self, exec: &mut Exec, buffer: Buffer) {
+        exec.current
+            .as_mut()
+            .expect("a batch is recording")
+            .keep
+            .push(buffer);
+    }
+
+    // -- Submission and completion ----------------------------------------------------------------
+
+    fn submit(&self, exec: &mut Exec) -> Result<()> {
+        let Some(mut batch) = exec.current.take() else {
+            return Ok(());
+        };
+        if batch.commands == 0 {
+            exec.current = Some(batch);
+            return Ok(());
+        }
+        // Make the batch's writes visible to the host, for the reads that follow its fence.
+        let to_host = vk::MemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::SHADER_WRITE | vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::HOST_READ);
+        // SAFETY: the command buffer is recording, under the exec lock.
+        unsafe {
+            self.device.cmd_pipeline_barrier(
+                batch.cmd,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::HOST,
+                vk::DependencyFlags::empty(),
+                &[to_host],
+                &[],
+                &[],
+            );
+            self.device
+                .end_command_buffer(batch.cmd)
+                .map_err(|e| vk_error("ending a command buffer", e))?;
+        }
+        let fence = match exec.spare_fences.pop() {
+            Some(f) => f,
+            None => {
+                // SAFETY: a valid device.
+                unsafe {
+                    self.device
+                        .create_fence(&vk::FenceCreateInfo::default(), None)
+                }
+                .map_err(|e| vk_error("creating a fence", e))?
+            }
+        };
+        let cmds = [batch.cmd];
+        let submit = vk::SubmitInfo::default().command_buffers(&cmds);
+        // SAFETY: the queue is used under the exec lock; the command buffer is executable and the
+        // fence unsignaled.
+        unsafe { self.device.queue_submit(self.queue, &[submit], fence) }
+            .map_err(|e| vk_error("submitting to the queue", e))?;
+        batch.fence = fence;
+        let serial = batch.serial;
+        exec.in_flight.push_back(batch);
+        // In this order, so that a buffer dropped meanwhile is tagged with this serial or a later
+        // one.
+        self.submitted.store(serial, Ordering::SeqCst);
+        self.nonempty.store(false, Ordering::SeqCst);
+        self.recording.store(serial + 1, Ordering::SeqCst);
+        self.retire_done(exec, false)
+    }
+
+    /// Retires the submitted batches that have completed: all of them, waiting, with `wait`.
+    fn retire_done(&self, exec: &mut Exec, wait: bool) -> Result<()> {
+        let mut retired = false;
+        while let Some(batch) = exec.in_flight.front() {
+            let fence = batch.fence;
+            if wait {
+                // SAFETY: the fence was submitted with the batch and is waited on under the exec
+                // lock.
+                unsafe { self.device.wait_for_fences(&[fence], true, u64::MAX) }
+                    .map_err(|e| vk_error("waiting for the GPU", e))?;
+            } else {
+                // SAFETY: as above.
+                let done = unsafe { self.device.get_fence_status(fence) }
+                    .map_err(|e| vk_error("checking a fence", e))?;
+                if !done {
+                    break;
+                }
+            }
+            let batch = exec.in_flight.pop_front().expect("checked above");
+            // SAFETY: the batch has completed: its command buffer, fence and descriptor pools are
+            // idle.
+            unsafe {
+                self.device
+                    .reset_command_buffer(batch.cmd, vk::CommandBufferResetFlags::empty())
+                    .map_err(|e| vk_error("resetting a command buffer", e))?;
+                self.device
+                    .reset_fences(&[batch.fence])
+                    .map_err(|e| vk_error("resetting a fence", e))?;
+                for pool in &batch.pools {
+                    self.device
+                        .reset_descriptor_pool(*pool, vk::DescriptorPoolResetFlags::empty())
+                        .map_err(|e| vk_error("resetting a descriptor pool", e))?;
+                }
+            }
+            exec.spare_cmds.push(batch.cmd);
+            exec.spare_fences.push(batch.fence);
+            exec.spare_pools.extend(batch.pools);
+            self.completed.store(batch.serial, Ordering::SeqCst);
+            drop(batch.keep);
+            retired = true;
+        }
+        if retired {
+            lock(&self.alloc).collect(&self.device, self.completed.load(Ordering::SeqCst));
+        }
+        Ok(())
+    }
+
+    /// Submits what is recorded and waits until the device has run everything.
+    pub(crate) fn wait_idle(&self) -> Result<()> {
+        {
+            let mut exec = lock(&self.exec);
+            self.submit(&mut exec)?;
+            self.retire_done(&mut exec, true)?;
+        }
+        self.save_pipeline_cache_if_due();
+        Ok(())
+    }
+
+    // -- Host transfers ---------------------------------------------------------------------------
+
+    /// Writes `data` into `dst` at `offset`. With `fresh`, `dst` is a new buffer no command has
+    /// used yet; otherwise the write is ordered after the commands recorded before it.
+    pub(crate) fn upload(
+        self: &Arc<Self>,
+        dst: &Buffer,
+        offset: u64,
+        data: &[u8],
+        fresh: bool,
+    ) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        if dst.is_mapped() {
+            if !fresh {
+                self.wait_idle()?;
+            }
+            // SAFETY: the buffer is mapped and no pending command uses it (it is fresh, or the
+            // device is idle).
+            unsafe { dst.range().mapped_slice_mut(offset, data.len()) }.copy_from_slice(data);
+            return Ok(());
+        }
+        let mut done = 0u64;
+        let mut chunks = 0u32;
+        while done < data.len() as u64 {
+            let len = (data.len() as u64 - done).min(STAGING_CHUNK);
+            let staging = self.alloc(MemKind::Staging, len)?;
+            // SAFETY: the staging buffer is fresh, mapped and owned here.
+            unsafe { staging.range().mapped_slice_mut(0, len as usize) }
+                .copy_from_slice(&data[done as usize..(done + len) as usize]);
+            self.copy(&staging, 0, dst, offset + done, len)?;
+            {
+                let mut exec = lock(&self.exec);
+                if exec.current.is_some() {
+                    self.keep(&mut exec, staging);
+                }
+                // Else the copy's batch was just submitted, and dropping the staging buffer tags it
+                // with that batch's serial.
+            }
+            done += len;
+            chunks += 1;
+            if chunks.is_multiple_of(8) {
+                // Bound the staging memory a large upload holds.
+                self.wait_idle()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads `len` bytes of `src` at `offset`, after every command recorded before.
+    pub(crate) fn download(
+        self: &Arc<Self>,
+        src: &Buffer,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>> {
+        let mut out = vec![0u8; len];
+        if len == 0 {
+            return Ok(out);
+        }
+        if src.is_mapped() {
+            self.wait_idle()?;
+            // SAFETY: the buffer is mapped and the device idle, its writes made visible to the host
+            // by the batch's final barrier.
+            out.copy_from_slice(unsafe { src.range().mapped_slice(offset, len) });
+            return Ok(out);
+        }
+        let mut done = 0usize;
+        while done < len {
+            let n = (len - done).min(STAGING_CHUNK as usize);
+            let staging = self.alloc(MemKind::Staging, n as u64)?;
+            self.copy(src, offset + done as u64, &staging, 0, n as u64)?;
+            self.wait_idle()?;
+            // SAFETY: the copy has completed and its writes are visible to the host.
+            out[done..done + n].copy_from_slice(unsafe { staging.range().mapped_slice(0, n) });
+            done += n;
+        }
+        Ok(out)
+    }
+
+    // -- Pipelines --------------------------------------------------------------------------------
+
+    fn pipeline(
+        &self,
+        kernel: &'static candle_vulkan_kernels::Kernel,
+        spec: u32,
+        bindings: usize,
+    ) -> Result<vk::Pipeline> {
+        let mut pipes = lock(&self.pipes);
+        if let Some(p) = pipes.pipelines.get(&(kernel.name, spec)) {
+            return Ok(*p);
+        }
+        let module = match pipes.modules.get(kernel.name) {
+            Some(m) => *m,
+            None => {
+                let words: Vec<u32> = kernel
+                    .spirv
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect();
+                let info = vk::ShaderModuleCreateInfo::default().code(&words);
+                // SAFETY: the words are a SPIR-V module glslc compiled for Vulkan 1.2.
+                let m = unsafe { self.device.create_shader_module(&info, None) }
+                    .map_err(|e| vk_error(&format!("creating the {} shader", kernel.name), e))?;
+                pipes.modules.insert(kernel.name, m);
+                m
+            }
+        };
+        let entries = [vk::SpecializationMapEntry {
+            constant_id: 0,
+            offset: 0,
+            size: 4,
+        }];
+        let spec_data = spec.to_ne_bytes();
+        let spec_info = vk::SpecializationInfo::default()
+            .map_entries(&entries)
+            .data(&spec_data);
+        let subgroups = kernel.needs & candle_vulkan_kernels::NEEDS_SUBGROUP_ARITHMETIC != 0;
+        let mut flags = vk::PipelineShaderStageCreateFlags::empty();
+        if subgroups && self.caps.full_subgroups {
+            flags |= vk::PipelineShaderStageCreateFlags::REQUIRE_FULL_SUBGROUPS;
+        }
+        let mut required = vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+            .required_subgroup_size(self.caps.required_subgroup_size.unwrap_or(0));
+        let mut stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(module)
+            .name(c"main")
+            .specialization_info(&spec_info)
+            .flags(flags);
+        if subgroups && self.caps.required_subgroup_size.is_some() {
+            stage = stage.push_next(&mut required);
+        }
+        let info = vk::ComputePipelineCreateInfo::default()
+            .stage(stage)
+            .layout(self.pipeline_layouts[bindings]);
+        // SAFETY: the module, layout and cache belong to this device; the cache is used under the
+        // pipes lock.
+        let pipeline = unsafe {
+            self.device
+                .create_compute_pipelines(pipes.cache, &[info], None)
+        }
+        .map_err(|(_, e)| vk_error(&format!("creating the {} pipeline", kernel.name), e))?[0];
+        pipes.pipelines.insert((kernel.name, spec), pipeline);
+        pipes.dirty = true;
+        Ok(pipeline)
+    }
+
+    fn save_pipeline_cache_if_due(&self) {
+        let due = {
+            let pipes = lock(&self.pipes);
+            pipes.dirty
+                && self.cache_path.is_some()
+                && pipes
+                    .last_save
+                    .is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2))
+        };
+        if due {
+            if let Err(e) = self.save_pipeline_cache() {
+                tracing::warn!("vulkan: saving the pipeline cache: {e}");
+            }
+        }
+    }
+
+    /// Writes the pipeline cache to the file `CANDLE_VULKAN_PIPELINE_CACHE` names (with `.N` added
+    /// for device N past the first), if it names one.
+    pub(crate) fn save_pipeline_cache(&self) -> Result<()> {
+        let Some(path) = &self.cache_path else {
+            return Ok(());
+        };
+        let data = {
+            let mut pipes = lock(&self.pipes);
+            // SAFETY: the cache is used under the pipes lock.
+            let data = unsafe { self.device.get_pipeline_cache_data(pipes.cache) }
+                .map_err(|e| vk_error("reading the pipeline cache", e))?;
+            pipes.dirty = false;
+            pipes.last_save = Some(std::time::Instant::now());
+            data
+        };
+        if data.len() < 32 || data[..32] != self.cache_header {
+            return Ok(());
+        }
+        let mut tmp = path.clone().into_os_string();
+        tmp.push(format!(".tmp{}", std::process::id()));
+        std::fs::write(&tmp, &data)
+            .and_then(|_| std::fs::rename(&tmp, path))
+            .map_err(|e| Error::Vulkan(format!("writing {}: {e}", path.display())))
+    }
+}
+
+// -------------------------------------------------------------------------------------------------
+// Buffers.
+
+/// A range of device (or staging) memory, returned to the allocator when dropped, once no pending
+/// batch can use it.
+pub(crate) struct Buffer {
+    range: Option<Range>,
+    device: Arc<DeviceInner>,
+}
+
+impl Buffer {
+    fn range(&self) -> &Range {
+        self.range.as_ref().expect("a live buffer has its range")
+    }
+
+    pub(crate) fn vk_buffer(&self) -> vk::Buffer {
+        self.range().block.buffer
+    }
+
+    pub(crate) fn offset(&self) -> u64 {
+        self.range().offset
+    }
+
+    /// The size in bytes (rounded up from what was asked).
+    pub(crate) fn size(&self) -> u64 {
+        self.range().size
+    }
+
+    fn is_mapped(&self) -> bool {
+        self.range().block.is_mapped()
+    }
+}
+
+impl Drop for Buffer {
+    fn drop(&mut self) {
+        if let Some(range) = self.range.take() {
+            self.device.release(range);
+        }
+    }
+}
+
+impl std::fmt::Debug for Buffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Buffer({} bytes at {})", self.size(), self.offset())
+    }
+}
