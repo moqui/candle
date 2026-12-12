@@ -1074,11 +1074,24 @@ impl candle::InplaceOp3 for KvWrite {
         let Some((o1, o2)) = l1.contiguous_offsets() else {
             candle::bail!("kv_write: the cache must be contiguous")
         };
-        let mut cache = s1.as_cuda_slice_mut::<f32>()?.slice_mut(o1..o2);
-        let func = dev.get_or_load_func("kv_write_f32", &kernels::FUSED)?;
         let (t_i, hk_i, d_i, c_i, p_i) = (t as i32, hk as i32, d as i32, cap as i32, pos0 as i32);
-        let mut b = func.builder();
-        b.arg(&mut cache);
+        let (mut cache32, mut cache16);
+        let (func, mut b);
+        match candle::backend::BackendStorage::dtype(&*s1) {
+            DType::F32 => {
+                cache32 = s1.as_cuda_slice_mut::<f32>()?.slice_mut(o1..o2);
+                func = dev.get_or_load_func("kv_write_f32", &kernels::FUSED)?;
+                b = func.builder();
+                b.arg(&mut cache32);
+            }
+            DType::F16 => {
+                cache16 = s1.as_cuda_slice_mut::<half::f16>()?.slice_mut(o1..o2);
+                func = dev.get_or_load_func("kv_write_f16", &kernels::FUSED)?;
+                b = func.builder();
+                b.arg(&mut cache16);
+            }
+            dt => candle::bail!("kv_write: no CUDA kernel for a cache of {dt:?}"),
+        }
         b.arg(&k);
         b.arg(&v);
         b.arg(&t_i);
@@ -1322,11 +1335,16 @@ impl candle::CustomOp3 for AttentionGated {
             pos0,
             scale,
         } = *self;
-        let kernel = match d {
-            64 => "attention_gated_f32_d2",
-            128 => "attention_gated_f32_d4",
-            256 => "attention_gated_f32_d8",
+        let dpl = match d {
+            64 => 2,
+            128 => 4,
+            256 => 8,
             _ => candle::bail!("attention_gated: no CUDA kernel for heads of {d}"),
+        };
+        let half_cache = match candle::backend::BackendStorage::dtype(s2) {
+            DType::F32 => false,
+            DType::F16 => true,
+            dt => candle::bail!("attention_gated: no CUDA kernel for a cache of {dt:?}"),
         };
         let dev = s1.device.clone();
         // A prompt on the tensor cores (sm_80 and up), where a key/value head's query heads fill its 64 rows evenly.
@@ -1338,68 +1356,64 @@ impl candle::CustomOp3 for AttentionGated {
                 .map(|major| major >= 8)
                 .unwrap_or(false)
         };
-        let (q, cache, qg) = (
+        let (q, qg) = (
             gpu::view(s1, l1, "attention_gated")?,
-            gpu::view(s2, l2, "attention_gated")?,
             gpu::view(s3, l3, "attention_gated")?,
         );
+        let Some((c1, c2)) = l2.contiguous_offsets() else {
+            candle::bail!("attention_gated: the cache must be contiguous")
+        };
         // SAFETY: the kernel writes every element.
         let out = unsafe { dev.alloc::<f32>(t * heads * d)? };
-        let (t_i, h_i, hk_i, c_i, p_i) =
-            (t as i32, heads as i32, hk as i32, cap as i32, pos0 as i32);
+        let (t_i, h_i, hk_i, p_i) = (t as i32, heads as i32, hk as i32, pos0 as i32);
         if tensor_cores {
-            // The keys and the transposed values of positions 0 .. pos0 + t in f16, padded with zeros to a whole
-            // number of 16-position tiles; then the attention over them.
+            // The keys and values in f16 (2, hk, positions, d): the cache itself, or an f32 cache's first pos0 + t
+            // positions copied (zeros up to a whole number of 16-position tiles).
             let n = pos0 + t;
             let n_pad = n.div_ceil(16) * 16;
-            let (convert, name) = match d {
-                64 => ("attn_kv_half_d64", "attention_gated_mma_f32_d64"),
-                128 => ("attn_kv_half_d128", "attention_gated_mma_f32_d128"),
-                _ => ("attn_kv_half_d256", "attention_gated_mma_f32_d256"),
+            let copy;
+            let (kv, kv_cap) = if half_cache {
+                (s2.as_cuda_slice::<half::f16>()?.slice(c1..c2), cap)
+            } else {
+                // SAFETY: attn_kv_half writes every element.
+                copy = unsafe { dev.alloc::<half::f16>(2 * hk * n_pad * d)? };
+                let cache = s2.as_cuda_slice::<f32>()?.slice(c1..c2);
+                let func = dev.get_or_load_func(&format!("attn_kv_half_d{d}"), &kernels::FUSED)?;
+                let (c_i, n_i, n_pad_i) = (cap as i32, n as i32, n_pad as i32);
+                let mut b = func.builder();
+                b.arg(&cache);
+                b.arg(&copy);
+                b.arg(&hk_i);
+                b.arg(&c_i);
+                b.arg(&n_i);
+                b.arg(&n_pad_i);
+                // SAFETY: ffi; the cache holds hk key and value heads of cap positions, n <= cap.
+                unsafe { b.launch(gpu::grid(2 * hk * n_pad * d)) }.w()?;
+                drop(b);
+                (copy.slice(..), n_pad)
             };
-            // SAFETY: attn_kv_half writes every element of both.
-            let kh = unsafe { dev.alloc::<u16>(hk * n_pad * d)? };
-            let vth = unsafe { dev.alloc::<u16>(hk * n_pad * d)? };
-            let func = dev.get_or_load_func(convert, &kernels::FUSED)?;
-            let (n_i, n_pad_i) = (n as i32, n_pad as i32);
-            let mut b = func.builder();
-            b.arg(&cache);
-            b.arg(&kh);
-            b.arg(&vth);
-            b.arg(&hk_i);
-            b.arg(&c_i);
-            b.arg(&n_i);
-            b.arg(&n_pad_i);
-            let total = 2 * hk * n_pad * d;
-            let cfg = LaunchConfig {
-                grid_dim: (total.div_ceil(256) as u32, 1, 1),
-                block_dim: (256, 1, 1),
-                shared_mem_bytes: 0,
-            };
-            // SAFETY: ffi; the cache holds hk key and value heads of cap positions, n <= cap.
-            unsafe { b.launch(cfg) }.w()?;
-            drop(b);
-            // Shared memory: the 64 rows' queries, two tiles of 16 keys (both padded by 8 halves) and two of the
-            // values transposed (padded by 8), all f16: attn_mma_smem in fused.cu.
-            let smem = (ATTENTION_MMA_ROWS * (d + 8) + 2 * 16 * (d + 8) + 2 * d * (16 + 8)) * 2;
+            // Shared memory: the 64 rows' queries and two tiles of 16 positions' keys and values, each row padded by 8
+            // halves, all f16: attn_mma_smem in fused.cu.
+            let smem = (ATTENTION_MMA_ROWS * (d + 8) + 4 * 16 * (d + 8)) * 2;
             let tokens = ATTENTION_MMA_ROWS / group;
-            let func = dev.get_or_load_func(name, &kernels::FUSED)?;
+            let func =
+                dev.get_or_load_func(&format!("attention_gated_mma_f16_d{d}"), &kernels::FUSED)?;
             use candle::cuda_backend::cudarc::driver::sys::CUfunction_attribute;
             func.set_attribute(
                 CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
                 smem as i32,
             )
             .w()?;
+            let kv_cap_i = kv_cap as i32;
             let mut b = func.builder();
             b.arg(&q);
-            b.arg(&kh);
-            b.arg(&vth);
+            b.arg(&kv);
             b.arg(&qg);
             b.arg(&out);
             b.arg(&t_i);
             b.arg(&h_i);
             b.arg(&hk_i);
-            b.arg(&n_pad_i);
+            b.arg(&kv_cap_i);
             b.arg(&p_i);
             b.arg(&scale);
             let cfg = LaunchConfig {
@@ -1415,10 +1429,22 @@ impl candle::CustomOp3 for AttentionGated {
                 Shape::from((t, heads * d)),
             ));
         }
-        let func = dev.get_or_load_func(kernel, &kernels::FUSED)?;
+        let kernel = format!(
+            "attention_gated_{}_d{dpl}",
+            if half_cache { "f16" } else { "f32" }
+        );
+        let func = dev.get_or_load_func(&kernel, &kernels::FUSED)?;
+        let c_i = cap as i32;
         let mut b = func.builder();
         b.arg(&q);
-        b.arg(&cache);
+        let (cache32, cache16);
+        if half_cache {
+            cache16 = s2.as_cuda_slice::<half::f16>()?.slice(c1..c2);
+            b.arg(&cache16);
+        } else {
+            cache32 = s2.as_cuda_slice::<f32>()?.slice(c1..c2);
+            b.arg(&cache32);
+        }
         b.arg(&qg);
         b.arg(&out);
         b.arg(&t_i);

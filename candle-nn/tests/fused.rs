@@ -123,16 +123,24 @@ fn fused_cuda() -> Result<()> {
 /// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
 fn attention(device: &Device) -> Result<()> {
     // A prompt's few tokens, and a decode step's one.
-    for t in [3, 1] {
-        attention_of(device, t, 4, 2, 64, 16, 5, 16, 1e-4)?;
-        // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
-        attention_of(device, t, 16, 2, 256, 64, 5, 16, 1e-4)?;
+    // An f32 cache, and on CUDA an f16 one (its keys and values rounded: to 5e-3).
+    let dtypes: &[(DType, f32)] = if device.is_cuda() {
+        &[(DType::F32, 1e-4), (DType::F16, 5e-3)]
+    } else {
+        &[(DType::F32, 1e-4)]
+    };
+    for &(dtype, tolerance) in dtypes {
+        for t in [3, 1] {
+            attention_of(device, t, 4, 2, 64, 16, 5, 16, dtype, tolerance)?;
+            // Qwen4's: 16 query heads of 256 over 2 key/value heads, rotary over 64.
+            attention_of(device, t, 16, 2, 256, 64, 5, 16, dtype, tolerance)?;
+        }
+        // Prompts long enough for CUDA's tensor-core kernel (f16 products): several of its tiles of keys and of tokens,
+        // ending part way through each, after a cache with earlier positions and with room past the prompt.
+        attention_of(device, 70, 16, 2, 256, 64, 37, 160, dtype, 5e-3)?;
+        attention_of(device, 41, 4, 2, 128, 32, 0, 64, dtype, 5e-3)?;
+        attention_of(device, 33, 8, 1, 64, 16, 9, 48, dtype, 5e-3)?;
     }
-    // Prompts long enough for CUDA's tensor-core kernel (f16 products): several of its tiles of keys and of tokens,
-    // ending part way through each, after a cache with earlier positions and with room past the prompt.
-    attention_of(device, 70, 16, 2, 256, 64, 37, 160, 5e-3)?;
-    attention_of(device, 41, 4, 2, 128, 32, 0, 64, 5e-3)?;
-    attention_of(device, 33, 8, 1, 64, 16, 9, 48, 5e-3)?;
     Ok(())
 }
 
@@ -146,6 +154,7 @@ fn attention_of(
     rot: usize,
     pos0: usize,
     cap: usize,
+    dtype: DType,
     tolerance: f32,
 ) -> Result<()> {
     use candle_nn::fused::{attention_gated, kv_write, qk_norm_rope, AttentionShape};
@@ -191,17 +200,23 @@ fn attention_of(
 
     // A cache with pos0 earlier positions, then this step's rows written in.
     // Positions past the prompt hold garbage the attention must not read: NaN.
-    let cache = (Tensor::zeros((2, hk, cap, d), DType::F32, device)? + f64::NAN)?;
+    let cache =
+        (Tensor::zeros((2, hk, cap, d), DType::F32, device)? + f64::NAN)?.to_dtype(dtype)?;
     let (old_k, old_v) = (r(&[pos0, hk, d])?, r(&[pos0, hk, d])?);
     kv_write(&cache, &old_k, &old_v, 0)?;
     kv_write(&cache, &kr, &v, pos0)?;
     let all_k = Tensor::cat(&[&old_k, &kr], 0)?; // (pos0 + t, hk, d)
     let all_v = Tensor::cat(&[&old_v, &v], 0)?;
-    close(
-        &cache.get(0)?.narrow(1, 0, pos0 + t)?,
-        &all_k.transpose(0, 1)?,
-        "kv_write keys",
-    )?;
+    let written = (cache.get(0)?.narrow(1, 0, pos0 + t)?.to_dtype(DType::F32)?
+        - all_k.transpose(0, 1)?)?
+    .abs()?
+    .flatten_all()?
+    .max(0)?
+    .to_scalar::<f32>()?;
+    assert!(
+        written < tolerance,
+        "kv_write keys into a cache of {dtype:?}: {written}"
+    );
 
     let scale = 1.0 / (d as f32).sqrt();
     let got = attention_gated(&q, &cache, &qg, pos0, scale)?;
@@ -236,7 +251,7 @@ fn attention_of(
         .to_scalar::<f32>()?;
     assert!(
         diff < tolerance,
-        "attention_gated, {t} tokens of {h} heads of {d}: {diff}"
+        "attention_gated, {t} tokens of {h} heads of {d}, a cache of {dtype:?}: {diff}"
     );
     Ok(())
 }
@@ -269,7 +284,12 @@ fn attention_cuda_time() -> Result<()> {
     let (h, hk, d) = (16, 2, 256);
     let q = Tensor::randn(0f32, 1.0, (t, h, d), dev)?;
     let qg = Tensor::randn(0f32, 1.0, (t, h * 2 * d), dev)?;
-    let cache = Tensor::randn(0f32, 1.0, (2, hk, 4096, d), dev)?;
+    // ATTN_CACHE=f16 for an f16 cache.
+    let dtype = match std::env::var("ATTN_CACHE").as_deref() {
+        Ok("f16") => DType::F16,
+        _ => DType::F32,
+    };
+    let cache = Tensor::randn(0f32, 1.0, (2, hk, 4096, d), dev)?.to_dtype(dtype)?;
     let scale = 1.0 / (d as f32).sqrt();
     candle_nn::fused::attention_gated(&q, &cache, &qg, pos0, scale)?;
     dev.synchronize()?;
@@ -279,7 +299,7 @@ fn attention_cuda_time() -> Result<()> {
     }
     dev.synchronize()?;
     println!(
-        "attention_gated, {t} tokens after {pos0}: {:.3} ms",
+        "attention_gated, {t} tokens after {pos0}, a cache of {dtype:?}: {:.3} ms",
         started.elapsed().as_secs_f64() * 1e3 / 50.0
     );
     Ok(())
