@@ -37,7 +37,31 @@ pub fn call_fused(
     threadgroup: &[usize],
     grid: FusedGrid,
 ) -> Result<(), MetalKernelError> {
-    let pipeline = kernels.load_pipeline(device, Source::Fused, name)?;
+    call_of(
+        device,
+        ep,
+        kernels,
+        Source::Fused,
+        name,
+        args,
+        threadgroup,
+        grid,
+    )
+}
+
+/// [`call_fused`] for a kernel of `source`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn call_of(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    source: Source,
+    name: &'static str,
+    args: &[FusedArg],
+    threadgroup: &[usize],
+    grid: FusedGrid,
+) -> Result<(), MetalKernelError> {
+    let pipeline = kernels.load_pipeline(device, source, name)?;
     let encoder = ep.encoder();
     let encoder: &ComputeCommandEncoder = encoder.as_ref();
     encoder.set_compute_pipeline_state(&pipeline);

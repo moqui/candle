@@ -7337,6 +7337,121 @@ kernel void kernel_mul_mm_id(
         sgitg);
 }
 
+// A mixture of experts' product for many tokens: kernel_mul_mm's, a tile an expert's 64 rows by up to 32 of the (token,
+// choice) pairs that chose it, so each expert's weights are read once for 32 pairs rather than once a pair. `order` is the
+// pairs (token * topk + choice) by expert, `tiles` (expert, where its pairs start in order, how many) with empty ones after
+// the last (fused.metal's moe_group makes both). A pair reads row pair / div of src1 (div is topk where a token's row
+// serves all its choices, 1 for a row a pair) and writes row pair of dst.
+template<typename block_q, short nl, void (*dequantize_func)(device const block_q *, short, thread half4x4 &)>
+kernel void kernel_mul_mm_moe(
+        device const uchar * src0s [[buffer(0)]],
+        device const float * src1 [[buffer(1)]],
+        device const uint  * order [[buffer(2)]],
+        device const uint4 * tiles [[buffer(3)]],
+        device       float * dst [[buffer(4)]],
+        constant     int   & ne00 [[buffer(5)]],
+        constant     int   & ne0 [[buffer(6)]],
+        constant     int   & nb01 [[buffer(7)]],
+        constant     int   & nb02 [[buffer(8)]],
+        constant     int   & div [[buffer(9)]],
+        threadgroup  uchar * shared_memory [[threadgroup(0)]],
+        uint3                tgpig[[threadgroup_position_in_grid]],
+        uint                 tiitg[[thread_index_in_threadgroup]],
+        uint                 sgitg[[simdgroup_index_in_threadgroup]]) {
+    const uint4 tile = tiles[tgpig.x];
+    if (tile.z == 0) {
+        return;
+    }
+    threadgroup half  * sa = (threadgroup half  *)(shared_memory);
+    threadgroup float * sb = (threadgroup float *)(shared_memory + 4096);
+    const int r0 = tgpig.y;
+
+    const short n_rows = min(ne0 - r0*BLOCK_SIZE_M, BLOCK_SIZE_M);
+    const short n_cols = tile.z;
+    // a thread shouldn't load data outside of the matrix
+    const short thread_row = min((short)(tiitg/THREAD_PER_ROW), (short)(n_rows - 1));
+    const short thread_col = min((short)(tiitg/THREAD_PER_COL), (short)(n_cols - 1));
+
+    simdgroup_half8x8  ma[4];
+    simdgroup_float8x8 mb[2];
+    simdgroup_float8x8 mc[8];
+    for (short i = 0; i < 8; i++){
+        mc[i] = make_filled_simdgroup_matrix<float, 8>(0.f);
+    }
+
+    short il = (tiitg % THREAD_PER_ROW);
+    const ushort offset1 = il/nl;
+    device const block_q * x = (device const block_q *)(src0s + (size_t)tile.x*nb02 + (r0*BLOCK_SIZE_M + thread_row)*nb01) + offset1;
+    device const float   * y = src1 + (size_t)(order[tile.y + thread_col] / div)*ne00
+        + BLOCK_SIZE_K / THREAD_PER_COL * (tiitg % THREAD_PER_COL);
+
+    for (int loop_k = 0; loop_k < ne00; loop_k += BLOCK_SIZE_K) {
+        // load data and store to threadgroup memory
+        half4x4 temp_a;
+        dequantize_func(x, il, temp_a);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll(16)
+        for (short i = 0; i < 16; i++) {
+            *(sa + SG_MAT_SIZE * ((tiitg/THREAD_PER_ROW/8) \
+            +                     (tiitg%THREAD_PER_ROW)*16 + (i/8)*8) \
+            +                     (tiitg/THREAD_PER_ROW)%8  + (i&7)*8) = temp_a[i/4][i%4];
+        }
+
+        *(threadgroup float2x4 *)(sb + (tiitg % THREAD_PER_COL)*8*32 + 8*(tiitg/THREAD_PER_COL)) = *((device float2x4 *) y);
+
+        il = (il + 2 < nl) ? il + 2 : il % 2;
+        x  = (il < 2) ? x + (2+nl-1)/nl : x;
+        y += BLOCK_SIZE_K;
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // the simdgroups of the tile's second 16 columns have nothing to do where it has none
+        if (sgitg >= 2 && n_cols <= 16) {
+            continue;
+        }
+        // load matrices from threadgroup memory and conduct outer products
+        threadgroup half  * lsma = (sa + THREAD_MAT_M*SG_MAT_SIZE*(sgitg%2));
+        threadgroup float * lsmb = (sb + THREAD_MAT_N*SG_MAT_SIZE*(sgitg/2));
+
+        #pragma unroll(4)
+        for (short ik = 0; ik < BLOCK_SIZE_K / 8; ik++) {
+            #pragma unroll(4)
+            for (short i = 0; i < 4; i++) {
+                simdgroup_load(ma[i], lsma + SG_MAT_SIZE * i);
+            }
+            simdgroup_barrier(mem_flags::mem_none);
+            #pragma unroll(2)
+            for (short i = 0; i < 2; i++) {
+                simdgroup_load(mb[i], lsmb + SG_MAT_SIZE * i);
+            }
+
+            lsma += BLOCK_SIZE_M/SG_MAT_ROW * SG_MAT_SIZE;
+            lsmb += BLOCK_SIZE_N/SG_MAT_ROW * SG_MAT_SIZE;
+
+            #pragma unroll(8)
+            for (short i = 0; i < 8; i++){
+                simdgroup_multiply_accumulate(mc[i], mb[i/4], ma[i%4], mc[i]);
+            }
+        }
+    }
+
+    // The tile's columns go to their pairs' rows.
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup float * temp_str = ((threadgroup float *) shared_memory) + 32 * (sgitg&1) + (16 * (sgitg>>1))*BLOCK_SIZE_M;
+    for (short i = 0; i < 8; i++) {
+        simdgroup_store(mc[i], temp_str + 8*(i%4) + 8*BLOCK_SIZE_M*(i/4), BLOCK_SIZE_M);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup const float * t = (threadgroup const float *) shared_memory;
+    for (short j = tiitg / 4; j < n_cols; j += 32) {
+        device float * D = dst + (size_t)order[tile.y + j]*ne0 + r0*BLOCK_SIZE_M;
+        for (short i = tiitg % 4; i < n_rows; i += 4) {
+            D[i] = t[j*BLOCK_SIZE_M + i];
+        }
+    }
+}
+
 #define QK_NL 16
 
 //
@@ -7431,6 +7546,15 @@ template [[host_name("kernel_mul_mm_id_iq1_s_f32")]]   kernel mat_mm_id_t kernel
 template [[host_name("kernel_mul_mm_id_iq1_m_f32")]]   kernel mat_mm_id_t kernel_mul_mm_id<block_iq1_m,   QK_NL, dequantize_iq1_m>;
 template [[host_name("kernel_mul_mm_id_iq4_nl_f32")]]  kernel mat_mm_id_t kernel_mul_mm_id<block_iq4_nl,  2,     dequantize_iq4_nl>;
 template [[host_name("kernel_mul_mm_id_iq4_xs_f32")]]  kernel mat_mm_id_t kernel_mul_mm_id<block_iq4_xs,  QK_NL, dequantize_iq4_xs>;
+
+typedef decltype(kernel_mul_mm_moe<block_q4_0, 2, dequantize_q4_0>) mat_mm_moe_t;
+
+template [[host_name("kernel_mul_mm_moe_q8_0_f32")]]    kernel mat_mm_moe_t kernel_mul_mm_moe<block_q8_0,   2,     dequantize_q8_0>;
+template [[host_name("kernel_mul_mm_moe_q4_K_f32")]]    kernel mat_mm_moe_t kernel_mul_mm_moe<block_q4_K,   QK_NL, dequantize_q4_K>;
+template [[host_name("kernel_mul_mm_moe_q5_K_f32")]]    kernel mat_mm_moe_t kernel_mul_mm_moe<block_q5_K,   QK_NL, dequantize_q5_K>;
+template [[host_name("kernel_mul_mm_moe_q6_K_f32")]]    kernel mat_mm_moe_t kernel_mul_mm_moe<block_q6_K,   QK_NL, dequantize_q6_K>;
+template [[host_name("kernel_mul_mm_moe_iq4_nl_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq4_nl, 2,     dequantize_iq4_nl>;
+template [[host_name("kernel_mul_mm_moe_iq4_xs_f32")]]  kernel mat_mm_moe_t kernel_mul_mm_moe<block_iq4_xs, QK_NL, dequantize_iq4_xs>;
 
 //
 // matrix-vector multiplication

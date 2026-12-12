@@ -335,6 +335,52 @@ kernel void top_k_f32(
     }
 }
 
+// ---- Grouping by expert ----
+
+// The n pairs (token * topk + choice) whose experts are `ids`, grouped for kernel_mul_mm_moe: `order` the pairs by
+// expert, and `tiles` (expert, its first pair's place in order, how many, 0) of up to `cols` pairs, then empty ones up
+// to max_tiles. One threadgroup.
+kernel void moe_group(
+        device const uint *ids [[buffer(0)]],
+        device uint *order [[buffer(1)]],
+        device uint4 *tiles [[buffer(2)]],
+        constant int &n [[buffer(3)]],
+        constant int &experts [[buffer(4)]],
+        constant int &cols [[buffer(5)]],
+        constant int &max_tiles [[buffer(6)]],
+        threadgroup atomic_uint *at [[threadgroup(0)]],
+        uint tid [[thread_index_in_threadgroup]],
+        uint nt [[threads_per_threadgroup]]) {
+    for (uint e = tid; e < (uint)experts; e += nt) {
+        atomic_store_explicit(&at[e], 0, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < (uint)n; i += nt) {
+        atomic_fetch_add_explicit(&at[min(ids[i], (uint)experts - 1)], 1, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0) {
+        uint from = 0;
+        int tile = 0;
+        for (uint e = 0; e < (uint)experts; ++e) {
+            const uint count = atomic_load_explicit(&at[e], memory_order_relaxed);
+            atomic_store_explicit(&at[e], from, memory_order_relaxed);
+            for (uint c = 0; c < count; c += cols) {
+                tiles[tile++] = uint4(e, from + c, min((uint)cols, count - c), 0);
+            }
+            from += count;
+        }
+        for (; tile < max_tiles; ++tile) {
+            tiles[tile] = uint4(0);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = tid; i < (uint)n; i += nt) {
+        const uint e = min(ids[i], (uint)experts - 1);
+        order[atomic_fetch_add_explicit(&at[e], 1, memory_order_relaxed)] = i;
+    }
+}
+
 // ---- Gated attention ----
 
 // Per-head RMS norms of queries and keys, then GPT-NeoX rotary embedding over each head's first `rot` dims (pairs i

@@ -24,8 +24,9 @@ pub use fused::{call_fused, FusedArg, FusedGrid};
 pub use indexing::*;
 pub use mlx_gemm::{call_mlx_gemm, call_mlx_gemv, GemmDType};
 pub use quantized::{
-    call_quantized_get_rows, call_quantized_matmul_mm_t, call_quantized_matmul_mv_id,
-    call_quantized_matmul_mv_t, GgmlDType,
+    call_quantized_get_rows, call_quantized_matmul_mm_t, call_quantized_matmul_moe,
+    call_quantized_matmul_mv_id, call_quantized_matmul_mv_t, quantized_matmul_moe_kernel,
+    GgmlDType, MOE_TILE_PAIRS,
 };
 pub use random::*;
 pub use reduce::*;

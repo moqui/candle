@@ -2123,7 +2123,7 @@ fn quantized_products_metal() -> Result<()> {
                 continue;
             }
             let dense = dense.reshape((experts, n, k))?;
-            for batch in [1usize, 3, 40] {
+            for batch in [1usize, 3, 40, 300] {
                 let ids: Vec<u32> = (0..batch * topk)
                     .map(|i| ((i * 7 + i / 3) % experts) as u32)
                     .collect();
@@ -2138,6 +2138,18 @@ fn quantized_products_metal() -> Result<()> {
                         want.push(xr.matmul(&dense.get(e as usize)?.t()?)?);
                     }
                     let want = Tensor::cat(&want, 0)?.reshape((batch, topk, n))?;
+                    // The same grouped by expert, as a prompt's tokens go.
+                    let groups = quantized::QTensor::moe_groups(&on_ids, experts)?;
+                    let quantized::QMatMul::QTensor(qt) = &qw else {
+                        panic!("quantized")
+                    };
+                    let x2 = x.to_device(dev)?.reshape((batch * x_rows, k))?;
+                    let grouped = qt.moe_grouped_forward(&x2, &groups)?.expect("a kernel");
+                    let off = far(&grouped, &want)?;
+                    assert!(
+                        off < 2e-3,
+                        "{dtype:?} grouped experts of {n} x {k}, {batch} tokens of {x_rows} rows: {off}"
+                    );
                     let off = far(&got, &want)?;
                     assert!(
                         off < 2e-3,

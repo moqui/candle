@@ -247,6 +247,64 @@ pub fn call_quantized_matmul_mv_id(
     Ok(())
 }
 
+/// Whether [`call_quantized_matmul_moe`] has a kernel for `dtype`.
+pub fn quantized_matmul_moe_kernel(dtype: GgmlDType) -> Option<&'static str> {
+    match dtype {
+        GgmlDType::Q8_0 => Some("kernel_mul_mm_moe_q8_0_f32"),
+        GgmlDType::Q4K => Some("kernel_mul_mm_moe_q4_K_f32"),
+        GgmlDType::Q5K => Some("kernel_mul_mm_moe_q5_K_f32"),
+        GgmlDType::Q6K => Some("kernel_mul_mm_moe_q6_K_f32"),
+        GgmlDType::IQ4NL => Some("kernel_mul_mm_moe_iq4_nl_f32"),
+        GgmlDType::IQ4XS => Some("kernel_mul_mm_moe_iq4_xs_f32"),
+        _ => None,
+    }
+}
+
+/// The pairs a tile of [`call_quantized_matmul_moe`] takes at most.
+pub const MOE_TILE_PAIRS: usize = 32;
+
+/// Each (token, choice) pair's product with its expert, the pairs taken by expert a tile at a time: the weights `rhs`
+/// `(experts, n, k)` of rows of `row_bytes`, the inputs `lhs` (a row for `div` pairs: a token's for its choices, or one
+/// a pair), `order` and the `tiles` fused.metal's `moe_group` made; into `dst` `(pairs, n)`.
+#[allow(clippy::too_many_arguments)]
+pub fn call_quantized_matmul_moe(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    name: &'static str,
+    (n, k): (usize, usize),
+    row_bytes: usize,
+    div: usize,
+    tiles: (&Buffer, usize),
+    rhs: &Buffer,
+    lhs: (&Buffer, usize),
+    order: &Buffer,
+    dst: &Buffer,
+) -> Result<(), MetalKernelError> {
+    use super::fused::{call_of, FusedArg, FusedGrid};
+    call_of(
+        device,
+        ep,
+        kernels,
+        Source::Quantized,
+        name,
+        &[
+            FusedArg::In(rhs, 0),
+            FusedArg::In(lhs.0, lhs.1),
+            FusedArg::In(order, 0),
+            FusedArg::In(tiles.0, 0),
+            FusedArg::Out(dst, 0),
+            FusedArg::I32(k as i32),
+            FusedArg::I32(n as i32),
+            FusedArg::I32(row_bytes as i32),
+            FusedArg::I32((n * row_bytes) as i32),
+            FusedArg::I32(div as i32),
+        ],
+        &[8192],
+        FusedGrid::Groups([tiles.1, divide(n, 64), 1], 128),
+    )
+}
+
 /// - src0 is usually weight
 /// - src1 is usually xs
 #[allow(clippy::too_many_arguments)]
