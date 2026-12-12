@@ -1075,7 +1075,7 @@ impl candle::InplaceOp3 for KvWrite {
             candle::bail!("kv_write: the cache must be contiguous")
         };
         let (t_i, hk_i, d_i, c_i, p_i) = (t as i32, hk as i32, d as i32, cap as i32, pos0 as i32);
-        let (mut cache32, mut cache16);
+        let (mut cache32, mut cache16, mut cache8);
         let (func, mut b);
         match candle::backend::BackendStorage::dtype(&*s1) {
             DType::F32 => {
@@ -1089,6 +1089,12 @@ impl candle::InplaceOp3 for KvWrite {
                 func = dev.get_or_load_func("kv_write_f16", &kernels::FUSED)?;
                 b = func.builder();
                 b.arg(&mut cache16);
+            }
+            DType::F8E4M3 => {
+                cache8 = s1.as_cuda_slice_mut::<float8::F8E4M3>()?.slice_mut(o1..o2);
+                func = dev.get_or_load_func("kv_write_f8e4m3", &kernels::FUSED)?;
+                b = func.builder();
+                b.arg(&mut cache8);
             }
             dt => candle::bail!("kv_write: no CUDA kernel for a cache of {dt:?}"),
         }
@@ -1341,9 +1347,11 @@ impl candle::CustomOp3 for AttentionGated {
             256 => 8,
             _ => candle::bail!("attention_gated: no CUDA kernel for heads of {d}"),
         };
-        let half_cache = match candle::backend::BackendStorage::dtype(s2) {
-            DType::F32 => false,
-            DType::F16 => true,
+        let cache_dtype = candle::backend::BackendStorage::dtype(s2);
+        let (half_cache, suffix) = match cache_dtype {
+            DType::F32 => (false, "f32"),
+            DType::F16 => (true, "f16"),
+            DType::F8E4M3 => (false, "f8e4m3"),
             dt => candle::bail!("attention_gated: no CUDA kernel for a cache of {dt:?}"),
         };
         let dev = s1.device.clone();
@@ -1367,8 +1375,8 @@ impl candle::CustomOp3 for AttentionGated {
         let out = unsafe { dev.alloc::<f32>(t * heads * d)? };
         let (t_i, h_i, hk_i, p_i) = (t as i32, heads as i32, hk as i32, pos0 as i32);
         if tensor_cores {
-            // The keys and values in f16 (2, hk, positions, d): the cache itself, or an f32 cache's first pos0 + t
-            // positions copied (zeros up to a whole number of 16-position tiles).
+            // The keys and values in f16 (2, hk, positions, d): the cache itself, or an f32 or fp8 cache's first
+            // pos0 + t positions copied (zeros up to a whole number of 16-position tiles).
             let n = pos0 + t;
             let n_pad = n.div_ceil(16) * 16;
             let copy;
@@ -1377,11 +1385,22 @@ impl candle::CustomOp3 for AttentionGated {
             } else {
                 // SAFETY: attn_kv_half writes every element.
                 copy = unsafe { dev.alloc::<half::f16>(2 * hk * n_pad * d)? };
-                let cache = s2.as_cuda_slice::<f32>()?.slice(c1..c2);
-                let func = dev.get_or_load_func(&format!("attn_kv_half_d{d}"), &kernels::FUSED)?;
+                let (c32, c8);
+                let name = if cache_dtype == DType::F8E4M3 {
+                    format!("attn_kv_half_f8e4m3_d{d}")
+                } else {
+                    format!("attn_kv_half_d{d}")
+                };
+                let func = dev.get_or_load_func(&name, &kernels::FUSED)?;
                 let (c_i, n_i, n_pad_i) = (cap as i32, n as i32, n_pad as i32);
                 let mut b = func.builder();
-                b.arg(&cache);
+                if cache_dtype == DType::F8E4M3 {
+                    c8 = s2.as_cuda_slice::<float8::F8E4M3>()?.slice(c1..c2);
+                    b.arg(&c8);
+                } else {
+                    c32 = s2.as_cuda_slice::<f32>()?.slice(c1..c2);
+                    b.arg(&c32);
+                }
                 b.arg(&copy);
                 b.arg(&hk_i);
                 b.arg(&c_i);
@@ -1429,21 +1448,25 @@ impl candle::CustomOp3 for AttentionGated {
                 Shape::from((t, heads * d)),
             ));
         }
-        let kernel = format!(
-            "attention_gated_{}_d{dpl}",
-            if half_cache { "f16" } else { "f32" }
-        );
+        let kernel = format!("attention_gated_{suffix}_d{dpl}");
         let func = dev.get_or_load_func(&kernel, &kernels::FUSED)?;
         let c_i = cap as i32;
         let mut b = func.builder();
         b.arg(&q);
-        let (cache32, cache16);
-        if half_cache {
-            cache16 = s2.as_cuda_slice::<half::f16>()?.slice(c1..c2);
-            b.arg(&cache16);
-        } else {
-            cache32 = s2.as_cuda_slice::<f32>()?.slice(c1..c2);
-            b.arg(&cache32);
+        let (cache32, cache16, cache8);
+        match cache_dtype {
+            DType::F16 => {
+                cache16 = s2.as_cuda_slice::<half::f16>()?.slice(c1..c2);
+                b.arg(&cache16);
+            }
+            DType::F8E4M3 => {
+                cache8 = s2.as_cuda_slice::<float8::F8E4M3>()?.slice(c1..c2);
+                b.arg(&cache8);
+            }
+            _ => {
+                cache32 = s2.as_cuda_slice::<f32>()?.slice(c1..c2);
+                b.arg(&cache32);
+            }
         }
         b.arg(&qg);
         b.arg(&out);

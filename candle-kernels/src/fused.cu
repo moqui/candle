@@ -3,6 +3,7 @@
 #include <stdint.h>
 #include <float.h>
 #include <cuda_fp16.h>
+#include <cuda_fp8.h>
 
 __device__ __forceinline__ float silu_f(float x) { return x / (1.f + expf(-x)); }
 __device__ __forceinline__ float sigmoid_f(float x) { return 1.f / (1.f + expf(-x)); }
@@ -268,8 +269,11 @@ extern "C" __global__ void qk_norm_rope_f32(const float *qg, const float *k, con
 // A cache element as f32, and back.
 __device__ __forceinline__ float cache_load(float v) { return v; }
 __device__ __forceinline__ float cache_load(__half v) { return __half2float(v); }
+__device__ __forceinline__ float cache_load(__nv_fp8_e4m3 v) { return float(v); }
 __device__ __forceinline__ void cache_store(float *p, float v) { *p = v; }
 __device__ __forceinline__ void cache_store(__half *p, float v) { *p = __float2half_rn(v); }
+// e4m3, saturated at its largest finite value (448): Qwen4's keys and values reach about 90.
+__device__ __forceinline__ void cache_store(__nv_fp8_e4m3 *p, float v) { *p = __nv_fp8_e4m3(v); }
 
 // Writes the rows k_new and v_new (T, Hk, D) at positions pos0.. of the cache (2, Hk, cap, D): keys, then values, in
 // the cache's type C.
@@ -296,6 +300,11 @@ extern "C" __global__ void kv_write_f32(float *cache, const float *k_new, const 
 
 extern "C" __global__ void kv_write_f16(__half *cache, const float *k_new, const float *v_new, int T, int Hk, int D,
                                         int cap, int pos0) {
+    kv_write(cache, k_new, v_new, T, Hk, D, cap, pos0);
+}
+
+extern "C" __global__ void kv_write_f8e4m3(__nv_fp8_e4m3 *cache, const float *k_new, const float *v_new, int T, int Hk,
+                                           int D, int cap, int pos0) {
     kv_write(cache, k_new, v_new, T, Hk, D, cap, pos0);
 }
 
@@ -390,6 +399,11 @@ __device__ void attention_gated(const float *q, const C *cache, const float *qg,
                                                            float *out, int T, int H, int Hk, int cap, int pos0,        \
                                                            float scale) {                                              \
         attention_gated<DPL, __half>(q, cache, qg, out, T, H, Hk, cap, pos0, scale);                                   \
+    }                                                                                                                  \
+    extern "C" __global__ void attention_gated_f8e4m3_d##DPL(const float *q, const __nv_fp8_e4m3 *cache,              \
+                                                              const float *qg, float *out, int T, int H, int Hk,       \
+                                                              int cap, int pos0, float scale) {                        \
+        attention_gated<DPL, __nv_fp8_e4m3>(q, cache, qg, out, T, H, Hk, cap, pos0, scale);                            \
     }
 
 ATTN_KERNEL(2)
@@ -413,9 +427,10 @@ __host__ __device__ constexpr int attn_mma_smem(int D) {
     return (ATTN_ROWS * (D + 8) + 4 * ATTN_BK * (D + 8)) * 2;
 }
 
-// An f32 cache's positions 0 .. n in f16, as (2, Hk, n_pad, D): its keys and values as they lie, zeros from n to n_pad.
-template <int D>
-__device__ void attn_kv_half(const float *cache, __half *kv, int Hk, int cap, int n, int n_pad) {
+// An f32 or fp8 cache's positions 0 .. n in f16, as (2, Hk, n_pad, D): its keys and values as they lie, zeros from n
+// to n_pad.
+template <int D, typename C>
+__device__ void attn_kv_half(const C *cache, __half *kv, int Hk, int cap, int n, int n_pad) {
     const size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x;
     const size_t plane = (size_t)n_pad * D;
     if (i >= 2 * Hk * plane) {
@@ -424,7 +439,7 @@ __device__ void attn_kv_half(const float *cache, __half *kv, int Hk, int cap, in
     const size_t which = i / plane;  // the (keys or values, head) plane
     const int p = (i % plane) / D;
     const int d = i % D;
-    kv[i] = __float2half_rn(p < n ? cache[(which * cap + p) * D + d] : 0.f);
+    kv[i] = __float2half_rn(p < n ? cache_load(cache[(which * cap + p) * D + d]) : 0.f);
 }
 
 __device__ __forceinline__ uint32_t attn_pack(float lo, float hi) {
@@ -670,7 +685,11 @@ __device__ void attention_gated_mma(const float *q, const __half *kv, const floa
 
 #define ATTN_MMA_KERNEL(D)                                                                                             \
     extern "C" __global__ void attn_kv_half_d##D(const float *cache, __half *kv, int Hk, int cap, int n, int n_pad) {  \
-        attn_kv_half<D>(cache, kv, Hk, cap, n, n_pad);                                                                 \
+        attn_kv_half<D, float>(cache, kv, Hk, cap, n, n_pad);                                                          \
+    }                                                                                                                  \
+    extern "C" __global__ void attn_kv_half_f8e4m3_d##D(const __nv_fp8_e4m3 *cache, __half *kv, int Hk, int cap, int n, \
+                                                        int n_pad) {                                                   \
+        attn_kv_half<D, __nv_fp8_e4m3>(cache, kv, Hk, cap, n, n_pad);                                                  \
     }                                                                                                                  \
     extern "C" __global__ void __launch_bounds__(128) attention_gated_mma_f16_d##D(                                    \
         const float *q, const __half *kv, const float *qg, float *out, int T, int H, int Hk, int cap, int pos0,        \

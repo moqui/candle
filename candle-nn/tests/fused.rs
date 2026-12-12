@@ -123,9 +123,10 @@ fn fused_cuda() -> Result<()> {
 /// causal grouped-query attention over a cache that holds earlier positions, and the sigmoid gate.
 fn attention(device: &Device) -> Result<()> {
     // A prompt's few tokens, and a decode step's one.
-    // An f32 cache, and on CUDA an f16 one (its keys and values rounded: to 5e-3).
+    // An f32 cache, and on CUDA an f16 one (its keys and values rounded: to 5e-3) and an e4m3 one (3 bits of mantissa,
+    // a relative step of 1/16: outputs within 0.04 to 0.11 of these random rows' over a few positions, to 0.2).
     let dtypes: &[(DType, f32)] = if device.is_cuda() {
-        &[(DType::F32, 1e-4), (DType::F16, 5e-3)]
+        &[(DType::F32, 1e-4), (DType::F16, 5e-3), (DType::F8E4M3, 0.2)]
     } else {
         &[(DType::F32, 1e-4)]
     };
@@ -137,9 +138,20 @@ fn attention(device: &Device) -> Result<()> {
         }
         // Prompts long enough for CUDA's tensor-core kernel (f16 products): several of its tiles of keys and of tokens,
         // ending part way through each, after a cache with earlier positions and with room past the prompt.
-        attention_of(device, 70, 16, 2, 256, 64, 37, 160, dtype, 5e-3)?;
-        attention_of(device, 41, 4, 2, 128, 32, 0, 64, dtype, 5e-3)?;
-        attention_of(device, 33, 8, 1, 64, 16, 9, 48, dtype, 5e-3)?;
+        attention_of(
+            device,
+            70,
+            16,
+            2,
+            256,
+            64,
+            37,
+            160,
+            dtype,
+            tolerance.max(5e-3),
+        )?;
+        attention_of(device, 41, 4, 2, 128, 32, 0, 64, dtype, tolerance.max(5e-3))?;
+        attention_of(device, 33, 8, 1, 64, 16, 9, 48, dtype, tolerance.max(5e-3))?;
     }
     Ok(())
 }
@@ -207,14 +219,21 @@ fn attention_of(
     kv_write(&cache, &kr, &v, pos0)?;
     let all_k = Tensor::cat(&[&old_k, &kr], 0)?; // (pos0 + t, hk, d)
     let all_v = Tensor::cat(&[&old_v, &v], 0)?;
-    let written = (cache.get(0)?.narrow(1, 0, pos0 + t)?.to_dtype(DType::F32)?
-        - all_k.transpose(0, 1)?)?
-    .abs()?
-    .flatten_all()?
-    .max(0)?
-    .to_scalar::<f32>()?;
+    // Relative to the key (at least 1): e4m3 rounds to within half its step, a sixteenth of the value.
+    let want_k = all_k.transpose(0, 1)?;
+    let written = (cache.get(0)?.narrow(1, 0, pos0 + t)?.to_dtype(DType::F32)? - &want_k)?
+        .abs()?
+        .div(&want_k.abs()?.maximum(1f64)?)?
+        .flatten_all()?
+        .max(0)?
+        .to_scalar::<f32>()?;
+    let key_tolerance = if dtype == DType::F8E4M3 {
+        0.07
+    } else {
+        tolerance
+    };
     assert!(
-        written < tolerance,
+        written < key_tolerance,
         "kv_write keys into a cache of {dtype:?}: {written}"
     );
 

@@ -1607,7 +1607,12 @@ impl BackendStorage for CudaStorage {
         };
         let inp = &inp;
 
-        let kernel_name = format!("cast_{}_{}", self.dtype().as_str(), dtype.as_str());
+        // cast.cu spells e4m3 `f8_e4m3` where DType::as_str gives `f8e4m3`.
+        let cast_name = |d: DType| match d {
+            DType::F8E4M3 => "f8_e4m3",
+            d => d.as_str(),
+        };
+        let kernel_name = format!("cast_{}_{}", cast_name(self.dtype()), cast_name(dtype));
         let func = dev.get_or_load_func(&kernel_name, &kernels::CAST)?;
         let slice = match dtype {
             DType::U8 => {
