@@ -185,6 +185,28 @@ fn variants() -> Vec<Variant> {
                     .need(kind_needs(a)),
             );
         }
+        // The ops of candle-nn's custom ops: softmax, the norms and rotary embeddings.
+        for (name, define) in [
+            ("softmax", "SOFTMAX"),
+            ("rms_norm", "RMS_NORM"),
+            ("layer_norm", "LAYER_NORM"),
+        ] {
+            v.push(
+                Variant::new(format!("{name}_{a}"), "rows.comp")
+                    .define(format!("A_KIND={ak}"))
+                    .define(format!("D_KIND={ak}"))
+                    .define(define)
+                    .define("NATIVE_F16")
+                    .need(kind_needs(a)),
+            );
+        }
+        v.push(
+            Variant::new(format!("rope_{a}"), "rope.comp")
+                .define(format!("A_KIND={ak}"))
+                .define(format!("D_KIND={ak}"))
+                .define("NATIVE_F16")
+                .need(kind_needs(a)),
+        );
         if a != "f32" {
             v.push(
                 Variant::new(format!("matmul_cm_{a}"), "matmul.comp")

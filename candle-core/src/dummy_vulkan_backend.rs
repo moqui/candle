@@ -270,7 +270,8 @@ impl crate::backend::BackendDevice for VulkanDevice {
 }
 
 pub use crate::vulkan_shared::{
-    fallback_count, fallback_counts, reset_fallback_counts, VulkanDeviceInfo, VulkanDeviceType,
+    fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
+    VulkanDeviceType,
 };
 
 /// The Vulkan devices; without the `vulkan` feature, an error.

@@ -89,19 +89,21 @@
 mod device;
 mod matmul;
 mod memory;
+mod nn;
 
 use crate::backend::{BackendDevice, BackendStorage};
 use crate::op::{BinaryOpT, CmpOp, ReduceOp, UnaryOpT};
-use crate::vulkan_shared::note_fallback;
 use crate::{CpuStorage, DType, DeviceLocation, Error, Layout, Result, Shape};
 use device::{Buffer, DeviceInner};
 use memory::MemKind;
 use std::sync::Arc;
 
 pub use crate::vulkan_shared::{
-    fallback_count, fallback_counts, reset_fallback_counts, VulkanDeviceInfo, VulkanDeviceType,
+    fallback_count, fallback_counts, note_fallback, reset_fallback_counts, VulkanDeviceInfo,
+    VulkanDeviceType,
 };
 pub use device::list_devices;
+pub use nn::RopeKind;
 
 /// The most dimensions a kernel takes after merging (the shaders' MAX_DIMS).
 const MAX_DIMS: usize = 6;
@@ -434,6 +436,7 @@ fn unary_code(name: &str) -> Option<u32> {
 const OP_AFFINE: u32 = 20;
 const OP_ELU: u32 = 21;
 const OP_POWF: u32 = 22;
+const OP_SIGMOID: u32 = 23;
 
 fn binary_code(name: &str) -> Option<u32> {
     Some(match name {

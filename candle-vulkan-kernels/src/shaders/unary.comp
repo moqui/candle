@@ -33,6 +33,7 @@ layout(constant_id = 0) const uint OP = 0;
 #define OP_AFFINE 20
 #define OP_ELU 21
 #define OP_POWF 22
+#define OP_SIGMOID 23
 
 layout(push_constant) uniform Params {
     uint n;
@@ -150,6 +151,8 @@ float apply(float x) {
         return x >= 0.0 ? x : p.p0 * (exp(x) - 1.0);
     case OP_POWF:
         return powf_rust(x, p.p0);
+    case OP_SIGMOID:
+        return 1.0 / (1.0 + exp(-x));
     default:
         return x;
     }

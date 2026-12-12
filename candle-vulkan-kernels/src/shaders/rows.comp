@@ -1,0 +1,120 @@
+#version 450
+// Ops over the last dimension of a contiguous tensor, a workgroup to a row, computed in f32: softmax (SOFTMAX),
+// rms_norm (RMS_NORM) and layer_norm (LAYER_NORM), as candle-nn has them (rms_norm divides by sqrt(mean(x^2) + eps),
+// layer_norm takes the variance as mean(x^2) - mean^2). Each invocation sums or takes the maximum of a stride of the
+// row, then the workgroup reduces in shared memory, the shape of ggml-vulkan's soft_max.comp, rms_norm.comp and
+// norm.comp (llama.cpp, MIT; see LICENSE-ggml). Elements are f32, f16 or bf16 (A_KIND, D_KIND), all of one kind.
+
+#include "common.glsl"
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+// The workgroup size, a power of two the host picks for the row's length.
+layout(constant_id = 0) const uint BLOCK = 256;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint x_off;
+    uint alpha_off;
+    uint beta_off;
+    float eps;
+} p;
+
+layout(binding = 0) readonly buffer X { A_T x[]; };
+#if defined(SOFTMAX)
+layout(binding = 1) writeonly buffer D { D_T d[]; };
+#elif defined(RMS_NORM)
+layout(binding = 1) readonly buffer Alpha { A_T alpha[]; };
+layout(binding = 2) writeonly buffer D { D_T d[]; };
+#else
+layout(binding = 1) readonly buffer Alpha { A_T alpha[]; };
+layout(binding = 2) readonly buffer Beta { A_T beta[]; };
+layout(binding = 3) writeonly buffer D { D_T d[]; };
+#endif
+
+shared float red[BLOCK];
+
+float reduce_sum(float v) {
+    const uint tid = gl_LocalInvocationID.x;
+    red[tid] = v;
+    barrier();
+    [[unroll]] for (uint s = BLOCK / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] += red[tid + s];
+        }
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+
+float reduce_max(float v) {
+    const uint tid = gl_LocalInvocationID.x;
+    red[tid] = v;
+    barrier();
+    [[unroll]] for (uint s = BLOCK / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            red[tid] = max(red[tid], red[tid + s]);
+        }
+        barrier();
+    }
+    const float r = red[0];
+    barrier();
+    return r;
+}
+
+void main() {
+    // The row is the same for the whole workgroup, so the return and the barriers are uniform.
+    const uint row = workgroup_index();
+    if (row >= p.rows) {
+        return;
+    }
+    const uint tid = gl_LocalInvocationID.x;
+    const uint xb = p.x_off + row * p.cols;
+    const uint db = row * p.cols;
+#if defined(SOFTMAX)
+    float m = uintBitsToFloat(0xff800000u);
+    for (uint i = tid; i < p.cols; i += BLOCK) {
+        m = max(m, A_LOAD(x[xb + i]));
+    }
+    m = reduce_max(m);
+    float s = 0.0;
+    for (uint i = tid; i < p.cols; i += BLOCK) {
+        s += exp(A_LOAD(x[xb + i]) - m);
+    }
+    s = reduce_sum(s);
+    for (uint i = tid; i < p.cols; i += BLOCK) {
+        d[db + i] = D_STORE(exp(A_LOAD(x[xb + i]) - m) / s);
+    }
+#elif defined(RMS_NORM)
+    float s2 = 0.0;
+    for (uint i = tid; i < p.cols; i += BLOCK) {
+        const float v = A_LOAD(x[xb + i]);
+        s2 = fma(v, v, s2);
+    }
+    s2 = reduce_sum(s2);
+    const float rms = sqrt(s2 / float(p.cols) + p.eps);
+    for (uint i = tid; i < p.cols; i += BLOCK) {
+        d[db + i] = D_STORE(A_LOAD(x[xb + i]) / rms * A_LOAD(alpha[p.alpha_off + i]));
+    }
+#else
+    float s1 = 0.0;
+    float s2 = 0.0;
+    for (uint i = tid; i < p.cols; i += BLOCK) {
+        const float v = A_LOAD(x[xb + i]);
+        s1 += v;
+        s2 = fma(v, v, s2);
+    }
+    s1 = reduce_sum(s1);
+    s2 = reduce_sum(s2);
+    const float mean = s1 / float(p.cols);
+    const float var = s2 / float(p.cols) - mean * mean;
+    const float inv_std = 1.0 / sqrt(var + p.eps);
+    for (uint i = tid; i < p.cols; i += BLOCK) {
+        const float v = (A_LOAD(x[xb + i]) - mean) * inv_std;
+        d[db + i] = D_STORE(fma(v, A_LOAD(alpha[p.alpha_off + i]), A_LOAD(beta[p.beta_off + i])));
+    }
+#endif
+}
