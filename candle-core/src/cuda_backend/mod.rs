@@ -369,7 +369,7 @@ impl Map1Any for FastReduce<'_> {
         let use_small_reduce = el_to_sum_per_block <= 32 && !return_index && name == "fast_sum";
         let (cfg, kernel_name_str) = if use_small_reduce {
             let threads = 256usize;
-            let blocks = (dst_el + threads - 1) / threads;
+            let blocks = dst_el.div_ceil(threads);
             (
                 LaunchConfig {
                     grid_dim: (blocks as u32, 1, 1),
