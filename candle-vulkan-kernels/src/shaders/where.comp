@@ -1,0 +1,59 @@
+#version 450
+// where_cond: d[i] = c[strided_c(i)] != 0 ? t[strided_t(i)] : f[strided_f(i)]. The values only move, so they go by
+// element size (ELEM_BITS); the condition is u8, u32 or i64 (COND_BITS 8, 32 or 64; a 64-bit one is read as two
+// words, so no variant needs 64-bit integers). Written for candle.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint rank;
+    uint flags; // bit 0: c is contiguous, bit 1: t, bit 2: f
+    uint c_off;
+    uint t_off;
+    uint f_off;
+    uint dims[MAX_DIMS];
+    uint c_strides[MAX_DIMS];
+    uint t_strides[MAX_DIMS];
+    uint f_strides[MAX_DIMS];
+} p;
+
+#if COND_BITS == 8
+layout(binding = 0) readonly buffer C { uint8_t c[]; };
+#define COND_TRUE(v) (uint(v) != 0u)
+#elif COND_BITS == 32
+layout(binding = 0) readonly buffer C { uint c[]; };
+#define COND_TRUE(v) ((v) != 0u)
+#else
+layout(binding = 0) readonly buffer C { uvec2 c[]; };
+#define COND_TRUE(v) (((v).x | (v).y) != 0u)
+#endif
+layout(binding = 1) readonly buffer T { E_T t[]; };
+layout(binding = 2) readonly buffer F { E_T f[]; };
+layout(binding = 3) writeonly buffer D { E_T d[]; };
+
+void main() {
+    uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    uint ic = i;
+    if ((p.flags & 1u) == 0u) {
+        STRIDED_OFFSET(ic, i, p.rank, p.dims, p.c_strides);
+    }
+    if (COND_TRUE(c[p.c_off + ic])) {
+        uint it = i;
+        if ((p.flags & 2u) == 0u) {
+            STRIDED_OFFSET(it, i, p.rank, p.dims, p.t_strides);
+        }
+        d[i] = t[p.t_off + it];
+    } else {
+        uint iff = i;
+        if ((p.flags & 4u) == 0u) {
+            STRIDED_OFFSET(iff, i, p.rank, p.dims, p.f_strides);
+        }
+        d[i] = f[p.f_off + iff];
+    }
+}

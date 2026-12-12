@@ -1,0 +1,32 @@
+#version 450
+// Strided copy by element size: d[d_off + i] = a[a_off + strided(i)]. Every dtype moves through this (copies,
+// contiguous clones, cat), so it only knows the element size. Written for candle.
+
+#include "common.glsl"
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform Params {
+    uint n;
+    uint rank;
+    uint flags; // bit 0: the source is contiguous
+    uint a_off;
+    uint d_off;
+    uint dims[MAX_DIMS];
+    uint a_strides[MAX_DIMS];
+} p;
+
+layout(binding = 0) readonly buffer A { E_T a[]; };
+layout(binding = 1) writeonly buffer D { E_T d[]; };
+
+void main() {
+    uint i = global_index();
+    if (i >= p.n) {
+        return;
+    }
+    uint src = i;
+    if ((p.flags & 1u) == 0u) {
+        STRIDED_OFFSET(src, i, p.rank, p.dims, p.a_strides);
+    }
+    d[p.d_off + i] = a[p.a_off + src];
+}
