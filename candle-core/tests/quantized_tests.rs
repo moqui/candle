@@ -2074,6 +2074,82 @@ fn indexed_moe_forward_cuda_reads_each_expert() -> Result<()> {
     Ok(())
 }
 
+/// On Metal the quantized products (one row, a few, many) and the indexed one of stacked experts (an input row shared
+/// by a token's choices and a row per choice) are the dequantized weights' own, whose activations are not quantized.
+#[cfg(feature = "metal")]
+#[test]
+fn quantized_products_metal() -> Result<()> {
+    let (dev, cpu) = (&Device::new_metal(0)?, &Device::Cpu);
+    let far = |got: &Tensor, want: &Tensor| -> Result<f32> {
+        let diff = (got.to_device(cpu)? - want)?
+            .abs()?
+            .flatten_all()?
+            .max(0)?
+            .to_scalar::<f32>()?;
+        Ok(diff / want.abs()?.flatten_all()?.max(0)?.to_scalar::<f32>()?)
+    };
+    let (experts, topk) = (5usize, 2usize);
+    for dtype in [
+        GgmlDType::Q4K,
+        GgmlDType::Q5K,
+        GgmlDType::Q6K,
+        GgmlDType::Q8_0,
+        GgmlDType::IQ4NL,
+        GgmlDType::IQ4XS,
+    ] {
+        // Qwen4's shapes: the experts' projections, and rows not a multiple of a kernel's.
+        for (n, k) in [(64usize, 512usize), (260, 1024), (33, 256)] {
+            let w = Tensor::randn(0f32, 1.0, (experts * n, k), cpu)?;
+            let q = quantized::QTensor::quantize(&w, dtype)?;
+            let dense = q.dequantize(cpu)?;
+            let on_gpu = |shape: &[usize]| -> Result<quantized::QMatMul> {
+                let storage = quantized::QStorage::from_data(q.data()?, dev, dtype)?;
+                quantized::QMatMul::from_qtensor(quantized::QTensor::new(storage, shape)?)
+            };
+            let qw = on_gpu(&[experts * n, k])?;
+            for rows in [1usize, 2, 3, 5, 8, 9, 40] {
+                // From an offset, as a view of a longer tensor is.
+                let x = Tensor::randn(0f32, 1.0, (rows + 1, k), cpu)?;
+                let got = qw.forward(&x.to_device(dev)?.narrow(0, 1, rows)?)?;
+                let want = x.narrow(0, 1, rows)?.matmul(&dense.t()?)?;
+                let off = far(&got, &want)?;
+                assert!(off < 2e-3, "{dtype:?} {n} x {k}, {rows} rows: {off}");
+            }
+            let qw = on_gpu(&[experts, n, k])?;
+            if n % 4 != 0 {
+                let x = Tensor::zeros((1, 1, k), DType::F32, dev)?;
+                let ids = Tensor::zeros((1, topk), DType::U32, dev)?;
+                assert!(qw.indexed_moe_forward(&x, &ids).is_err());
+                continue;
+            }
+            let dense = dense.reshape((experts, n, k))?;
+            for batch in [1usize, 3, 40] {
+                let ids: Vec<u32> = (0..batch * topk)
+                    .map(|i| ((i * 7 + i / 3) % experts) as u32)
+                    .collect();
+                let on_ids = Tensor::from_vec(ids.clone(), (batch, topk), dev)?;
+                for x_rows in [1, topk] {
+                    let x = Tensor::randn(0f32, 1.0, (batch, x_rows, k), cpu)?;
+                    let got = qw.indexed_moe_forward(&x.to_device(dev)?, &on_ids)?;
+                    let mut want = Vec::new();
+                    for (i, &e) in ids.iter().enumerate() {
+                        let row = if x_rows == 1 { 0 } else { i % topk };
+                        let xr = x.get(i / topk)?.get(row)?.unsqueeze(0)?;
+                        want.push(xr.matmul(&dense.get(e as usize)?.t()?)?);
+                    }
+                    let want = Tensor::cat(&want, 0)?.reshape((batch, topk, n))?;
+                    let off = far(&got, &want)?;
+                    assert!(
+                        off < 2e-3,
+                        "{dtype:?} experts of {n} x {k}, {batch} tokens of {x_rows} rows: {off}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The MMQ mixture-of-experts product (a prompt's, on a CUDA GPU) gives what the indexed product gives, for an input
 /// row shared by a token's choices and for a row per choice: experts routed evenly (one column tile each), and
 /// skewed (one expert every token's, several tiles; half of them none) with output rows not a whole number of tiles.

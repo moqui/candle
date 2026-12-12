@@ -181,6 +181,23 @@ fn gated_delta_net_cuda() -> Result<()> {
     run::<128, 70>(&dev)
 }
 
+#[cfg(feature = "metal")]
+#[test]
+fn gated_delta_net_metal() -> Result<()> {
+    let dev = Device::new_metal(0)?;
+    run::<64, 5>(&dev)?;
+    run::<128, 5>(&dev)?;
+    run::<128, 70>(&dev)
+}
+
+/// The Metal rule's time, as [`gated_delta_net_cpu_time`].
+#[cfg(feature = "metal")]
+#[test]
+#[ignore = "a timing"]
+fn gated_delta_net_metal_time() -> Result<()> {
+    time(&Device::new_metal(0)?)
+}
+
 /// The CPU rule's time at Qwen4's shape for `GDN_T` tokens (512): `cargo test --release -p candle-nn --test gated_delta_net -- --ignored --nocapture`.
 #[test]
 #[ignore = "a timing"]

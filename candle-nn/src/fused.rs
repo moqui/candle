@@ -220,6 +220,52 @@ impl candle::CustomOp3 for CausalConv1d {
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+        s3: &candle::MetalStorage,
+        l3: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let what = "causal_conv1d";
+        let CausalConv1d {
+            t,
+            c,
+            k,
+            dilation,
+            hist,
+            silu,
+        } = *self;
+        let dev = s1.device();
+        let n = t * c + hist * c;
+        let dst = metal::output(dev, n, DType::F32, what)?;
+        metal::run(
+            dev,
+            "causal_conv1d_f32",
+            &[
+                metal::f32_input(s1, l1, what)?,
+                metal::f32_input(s2, l2, what)?,
+                metal::f32_input(s3, l3, what)?,
+                FusedArg::Out(&dst, 0),
+                FusedArg::Out(&dst, t * c * DType::F32.size_in_bytes()),
+                FusedArg::I32(t as i32),
+                FusedArg::I32(c as i32),
+                FusedArg::I32(k as i32),
+                FusedArg::I32(dilation as i32),
+                FusedArg::I32(hist as i32),
+                FusedArg::I32(silu as i32),
+            ],
+            &[],
+            FusedGrid::Threads([c, t + hist, 1]),
+        )?;
+        Ok((metal::storage(dst, dev, n, DType::F32), Shape::from(n)))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -345,6 +391,34 @@ impl candle::CustomOp1 for TopkSoftmax {
         Ok((CpuStorage::F32(out), Shape::from(2 * rows * k)))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s: &candle::MetalStorage,
+        l: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let TopkSoftmax { rows, e, k } = *self;
+        let dev = s.device();
+        let n = 2 * rows * k;
+        let both = metal::output(dev, n, DType::F32, "topk_softmax")?;
+        metal::run(
+            dev,
+            "topk_softmax_f32",
+            &[
+                metal::f32_input(s, l, "topk_softmax")?,
+                FusedArg::Out(&both, 0),
+                FusedArg::I32(rows as i32),
+                FusedArg::I32(e as i32),
+                FusedArg::I32(k as i32),
+            ],
+            &[],
+            FusedGrid::Simds([rows, 1, 1]),
+        )?;
+        Ok((metal::storage(both, dev, n, DType::F32), Shape::from(n)))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -446,6 +520,33 @@ impl candle::CustomOp2 for SiluMul {
         Ok((CpuStorage::F32(out), l1.shape().clone()))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let n = l1.shape().elem_count();
+        let dev = s1.device();
+        let out = metal::output(dev, n, DType::F32, "silu_mul")?;
+        metal::run(
+            dev,
+            "silu_mul_f32",
+            &[
+                metal::f32_input(s1, l1, "silu_mul")?,
+                metal::f32_input(s2, l2, "silu_mul")?,
+                FusedArg::Out(&out, 0),
+            ],
+            &[],
+            FusedGrid::Threads([n, 1, 1]),
+        )?;
+        Ok((metal::storage(out, dev, n, DType::F32), l1.shape().clone()))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -525,6 +626,41 @@ impl candle::CustomOp1 for SiluScaledPrefix {
         Ok((CpuStorage::F32(out), Shape::from((rows, width))))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s: &candle::MetalStorage,
+        l: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let SiluScaledPrefix {
+            rows,
+            cols,
+            width,
+            scale,
+        } = *self;
+        let dev = s.device();
+        let out = metal::output(dev, rows * width, DType::F32, "silu_scaled_prefix")?;
+        metal::run(
+            dev,
+            "silu_scaled_prefix_f32",
+            &[
+                metal::f32_input(s, l, "silu_scaled_prefix")?,
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(cols as i32),
+                FusedArg::I32(width as i32),
+                FusedArg::F32(scale),
+            ],
+            &[],
+            FusedGrid::Threads([width, rows, 1]),
+        )?;
+        Ok((
+            metal::storage(out, dev, rows * width, DType::F32),
+            Shape::from((rows, width)),
+        ))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -601,6 +737,38 @@ impl candle::CustomOp2 for WeightedSum {
             }
         }
         Ok((CpuStorage::F32(out), Shape::from((t, n))))
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let (t, k, n) = l1.shape().dims3()?;
+        let dev = s1.device();
+        let out = metal::output(dev, t * n, DType::F32, "weighted_sum")?;
+        metal::run(
+            dev,
+            "weighted_sum_f32",
+            &[
+                metal::f32_input(s1, l1, "weighted_sum")?,
+                metal::f32_input(s2, l2, "weighted_sum")?,
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(k as i32),
+                FusedArg::I32(n as i32),
+            ],
+            &[],
+            FusedGrid::Threads([n, t, 1]),
+        )?;
+        Ok((
+            metal::storage(out, dev, t * n, DType::F32),
+            Shape::from((t, n)),
+        ))
     }
 
     #[cfg(feature = "cuda")]
@@ -702,6 +870,42 @@ impl candle::CustomOp3 for AddGated {
                 .for_each(|(ti, o)| row(ti, o));
         }
         Ok((CpuStorage::F32(out), l1.shape().clone()))
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+        s3: &candle::MetalStorage,
+        l3: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let (t, n) = l1.shape().dims2()?;
+        let dev = s1.device();
+        let (v_s, v_l) = self.v.storage_and_layout();
+        let out = metal::output(dev, t * n, DType::F32, "add_gated")?;
+        metal::run(
+            dev,
+            "add_gated_f32",
+            &[
+                metal::f32_input(s1, l1, "add_gated")?,
+                metal::f32_input(s2, l2, "add_gated")?,
+                metal::f32_input(s3, l3, "add_gated")?,
+                metal::f32_input(metal::held(&v_s, "add_gated")?, v_l, "add_gated")?,
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(n as i32),
+            ],
+            &[],
+            FusedGrid::Simds([t, 1, 1]),
+        )?;
+        Ok((
+            metal::storage(out, dev, t * n, DType::F32),
+            l1.shape().clone(),
+        ))
     }
 
     #[cfg(feature = "cuda")]
@@ -897,6 +1101,55 @@ impl candle::CustomOp2 for QkNormRope {
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let what = "qk_norm_rope";
+        let AttentionShape {
+            heads,
+            kv_heads,
+            head_dim: d,
+            rot,
+        } = self.shape;
+        let t = self.t;
+        let dev = s1.device();
+        let (qn_s, qn_l) = self.q_norm.storage_and_layout();
+        let (kn_s, kn_l) = self.k_norm.storage_and_layout();
+        let (if_s, if_l) = self.inv_freq.storage_and_layout();
+        let n = t * (heads + kv_heads) * d;
+        let dst = metal::output(dev, n, DType::F32, what)?;
+        metal::run(
+            dev,
+            "qk_norm_rope_f32",
+            &[
+                metal::f32_input(s1, l1, what)?,
+                metal::f32_input(s2, l2, what)?,
+                metal::f32_input(metal::held(&qn_s, what)?, qn_l, what)?,
+                metal::f32_input(metal::held(&kn_s, what)?, kn_l, what)?,
+                metal::f32_input(metal::held(&if_s, what)?, if_l, what)?,
+                FusedArg::Out(&dst, 0),
+                FusedArg::Out(&dst, t * heads * d * DType::F32.size_in_bytes()),
+                FusedArg::I32(t as i32),
+                FusedArg::I32(heads as i32),
+                FusedArg::I32(kv_heads as i32),
+                FusedArg::I32(d as i32),
+                FusedArg::I32(rot as i32),
+                FusedArg::I32(self.pos0 as i32),
+                FusedArg::F32(self.eps),
+            ],
+            &[d * DType::F32.size_in_bytes()],
+            FusedGrid::Simds([t * (heads + kv_heads), 1, 1]),
+        )?;
+        Ok((metal::storage(dst, dev, n, DType::F32), Shape::from(n)))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -1046,6 +1299,53 @@ impl candle::InplaceOp3 for KvWrite {
             }
         }
         Ok(())
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &mut candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+        s3: &candle::MetalStorage,
+        l3: &Layout,
+    ) -> Result<()> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let KvWrite {
+            t,
+            hk,
+            d,
+            cap,
+            pos0,
+        } = *self;
+        let dev = s1.device().clone();
+        let dtype = s1.dtype();
+        let name = match dtype {
+            DType::F32 => "kv_write_f32",
+            DType::F16 => "kv_write_f16",
+            DType::F8E4M3 => "kv_write_f8e4m3",
+            dt => candle::bail!("kv_write: no Metal kernel for a cache of {dt:?}"),
+        };
+        let Some((o1, _)) = l1.contiguous_offsets() else {
+            candle::bail!("kv_write: the cache must be contiguous")
+        };
+        metal::run(
+            &dev,
+            name,
+            &[
+                FusedArg::Out(s1.buffer(), o1 * dtype.size_in_bytes()),
+                metal::f32_input(s2, l2, "kv_write")?,
+                metal::f32_input(s3, l3, "kv_write")?,
+                FusedArg::I32(hk as i32),
+                FusedArg::I32(d as i32),
+                FusedArg::I32(cap as i32),
+                FusedArg::I32(pos0 as i32),
+            ],
+            &[],
+            FusedGrid::Threads([d, t * hk, 2]),
+        )
     }
 
     #[cfg(feature = "cuda")]
@@ -1520,6 +1820,80 @@ impl candle::CustomOp3 for AttentionGated {
         Ok((CpuStorage::F32(out), Shape::from((t, heads * d))))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+        s3: &candle::MetalStorage,
+        l3: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let what = "attention_gated";
+        let AttentionGated {
+            t,
+            heads,
+            hk,
+            d,
+            cap,
+            pos0,
+            scale,
+            ..
+        } = *self;
+        let dtype = s2.dtype();
+        let name = match (dtype, d) {
+            (DType::F32, 64) => "attention_gated_f32_d64",
+            (DType::F32, 128) => "attention_gated_f32_d128",
+            (DType::F32, 256) => "attention_gated_f32_d256",
+            (DType::F16, 64) => "attention_gated_f16_d64",
+            (DType::F16, 128) => "attention_gated_f16_d128",
+            (DType::F16, 256) => "attention_gated_f16_d256",
+            (DType::F8E4M3, 64) => "attention_gated_f8e4m3_d64",
+            (DType::F8E4M3, 128) => "attention_gated_f8e4m3_d128",
+            (DType::F8E4M3, 256) => "attention_gated_f8e4m3_d256",
+            _ => candle::bail!("{what}: no Metal kernel for heads of {d}, a cache of {dtype:?}"),
+        };
+        let dev = s1.device();
+        let q = metal::f32_input(s1, l1, what)?;
+        let out = metal::output(dev, t * heads * d, DType::F32, what)?;
+        // The selection, or (read by none) the queries in its place and 0 for every position.
+        let held = self.sel.as_ref().map(|s| s.storage_and_layout());
+        let (sel, n_sel) = match &held {
+            Some((s, l)) => (
+                metal::input(metal::held(s, what)?, l, DType::U32, what)?,
+                l.shape().elem_count() / t.max(1),
+            ),
+            None => (q, 0),
+        };
+        metal::run(
+            dev,
+            name,
+            &[
+                q,
+                metal::input(s2, l2, dtype, what)?,
+                metal::f32_input(s3, l3, what)?,
+                sel,
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(heads as i32),
+                FusedArg::I32(hk as i32),
+                FusedArg::I32(cap as i32),
+                FusedArg::I32(pos0 as i32),
+                FusedArg::I32(n_sel as i32),
+                FusedArg::F32(scale),
+            ],
+            // A row of d and a maximum and sum for each of the 8 simdgroups.
+            &[8 * d * DType::F32.size_in_bytes(), 8 * 8],
+            FusedGrid::Groups([heads, t, 1], 256),
+        )?;
+        Ok((
+            metal::storage(out, dev, t * heads * d, DType::F32),
+            Shape::from((t, heads * d)),
+        ))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -1852,6 +2226,47 @@ impl candle::CustomOp1 for QsaSelect {
         Ok((CpuStorage::U32(out), Shape::from((t, n_sel))))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s: &candle::MetalStorage,
+        l: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let QsaSelect {
+            t,
+            n,
+            pos0,
+            block,
+            picks,
+        } = *self;
+        let n_sel = picks * block + block - 1;
+        let dev = s.device();
+        let out = metal::output(dev, t * n_sel, DType::U32, "qsa_select")?;
+        // A bit a block, twice.
+        let words = n.div_ceil(32).max(1) * 4;
+        metal::run(
+            dev,
+            "qsa_select_f32",
+            &[
+                metal::f32_input(s, l, "qsa_select")?,
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(n as i32),
+                FusedArg::I32(pos0 as i32),
+                FusedArg::I32(block as i32),
+                FusedArg::I32(picks as i32),
+                FusedArg::I32(n_sel as i32),
+            ],
+            &[256 * 4, 2 * 4, words, words],
+            FusedGrid::Groups([t, 1, 1], 512),
+        )?;
+        Ok((
+            metal::storage(out, dev, t * n_sel, DType::U32),
+            Shape::from((t, n_sel)),
+        ))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -2030,6 +2445,46 @@ impl candle::InplaceOp2 for QsaPool {
         Ok(())
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &mut candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<()> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let what = "qsa_pool";
+        let dev = s1.device().clone();
+        let Some((o1, _)) = l1.contiguous_offsets() else {
+            candle::bail!("{what}: the blocks must be contiguous")
+        };
+        if s1.dtype() != DType::F32 {
+            candle::bail!("{what}: the blocks must be f32")
+        }
+        let (ws, wl) = self.k_norm.storage_and_layout();
+        let (fs, fl) = self.inv_freq.storage_and_layout();
+        let rot = 2 * self.inv_freq.dim(0)?;
+        metal::run(
+            &dev,
+            "qsa_pool",
+            &[
+                metal::f32_input(s2, l2, what)?,
+                metal::f32_input(metal::held(&ws, what)?, wl, what)?,
+                metal::f32_input(metal::held(&fs, what)?, fl, what)?,
+                FusedArg::Out(s1.buffer(), o1 * DType::F32.size_in_bytes()),
+                FusedArg::I32(self.b0 as i32),
+                FusedArg::I32(self.block as i32),
+                FusedArg::I32(self.dim as i32),
+                FusedArg::I32(rot as i32),
+                FusedArg::F32(self.eps),
+            ],
+            &[self.dim * DType::F32.size_in_bytes()],
+            FusedGrid::Simds([self.complete, 1, 1]),
+        )
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -2143,6 +2598,41 @@ impl candle::CustomOp1 for QsaQuery {
         }
         let n = out.len();
         Ok((CpuStorage::F32(out), Shape::from(n)))
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s: &candle::MetalStorage,
+        l: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let what = "qsa_query";
+        let dev = s.device();
+        let n = l.shape().elem_count();
+        let out = metal::output(dev, n, DType::F32, what)?;
+        let (ws, wl) = self.q_norm.storage_and_layout();
+        let (fs, fl) = self.inv_freq.storage_and_layout();
+        let rot = 2 * self.inv_freq.dim(0)?;
+        metal::run(
+            dev,
+            "qsa_query",
+            &[
+                metal::f32_input(s, l, what)?,
+                metal::f32_input(metal::held(&ws, what)?, wl, what)?,
+                metal::f32_input(metal::held(&fs, what)?, fl, what)?,
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(self.heads as i32),
+                FusedArg::I32(self.dim as i32),
+                FusedArg::I32(rot as i32),
+                FusedArg::I32(self.pos0 as i32),
+                FusedArg::F32(self.eps),
+            ],
+            &[self.dim * DType::F32.size_in_bytes()],
+            FusedGrid::Simds([n / self.dim, 1, 1]),
+        )?;
+        Ok((metal::storage(out, dev, n, DType::F32), Shape::from(n)))
     }
 
     #[cfg(feature = "cuda")]
@@ -2260,6 +2750,44 @@ impl candle::CustomOp2 for QsaScores {
         Ok((CpuStorage::F32(out), Shape::from((t, seen))))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let (heads, dim, seen) = (self.heads, self.dim, self.seen);
+        if !dim.is_multiple_of(4) {
+            candle::bail!("qsa_scores: keys of {dim}, not a multiple of 4")
+        }
+        let dev = s1.device();
+        let t = l1.shape().elem_count() / (heads * dim);
+        let out = metal::output(dev, t * seen, DType::F32, "qsa_scores")?;
+        metal::run(
+            dev,
+            "qsa_scores",
+            &[
+                metal::f32_input(s1, l1, "qsa_scores")?,
+                metal::f32_input(s2, l2, "qsa_scores")?,
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(heads as i32),
+                FusedArg::I32(dim as i32),
+                FusedArg::I32(seen as i32),
+                FusedArg::F32(self.scale),
+            ],
+            &[],
+            FusedGrid::Threads([seen, t, 1]),
+        )?;
+        Ok((
+            metal::storage(out, dev, t * seen, DType::F32),
+            Shape::from((t, seen)),
+        ))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,
@@ -2358,6 +2886,68 @@ impl candle::CustomOp1 for TopK {
             }
         }
         Ok((CpuStorage::U32(out), Shape::from((self.r, width))))
+    }
+
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s: &candle::MetalStorage,
+        l: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let (r, n, k, m) = (self.r, self.n, self.k, self.extra.len());
+        let width = 2 * (k + m);
+        let dev = s.device();
+        let x = metal::f32_input(s, l, "top_k")?;
+        // First each chunk's k largest, then the k of those.
+        let chunk = (4 * k).max(4096);
+        let chunks = n.div_ceil(chunk);
+        let mc = chunks * k;
+        let ci = metal::output(dev, r * mc, DType::U32, "top_k")?;
+        let cv = metal::output(dev, r * mc, DType::U32, "top_k")?;
+        let out = metal::output(dev, r * width, DType::U32, "top_k")?;
+        // a word for an empty list, never read
+        let extra = if m == 0 { &[0u32][..] } else { &self.extra };
+        let extra = dev.new_buffer_with_data(extra)?;
+        // The counts of a byte's values, and the one picked with how many are above it.
+        let select = [256 * 4, 2 * 4];
+        metal::run(
+            dev,
+            "top_k_chunks_f32",
+            &[
+                x,
+                FusedArg::Out(&ci, 0),
+                FusedArg::Out(&cv, 0),
+                FusedArg::I32(n as i32),
+                FusedArg::I32(k as i32),
+                FusedArg::I32(chunk as i32),
+                FusedArg::I32(chunks as i32),
+            ],
+            &select,
+            FusedGrid::Groups([chunks, r, 1], 512),
+        )?;
+        metal::run(
+            dev,
+            "top_k_f32",
+            &[
+                x,
+                FusedArg::In(&ci, 0),
+                FusedArg::In(&cv, 0),
+                FusedArg::In(&extra, 0),
+                FusedArg::Out(&out, 0),
+                FusedArg::I32(n as i32),
+                FusedArg::I32(k as i32),
+                FusedArg::I32(mc as i32),
+                FusedArg::I32(m as i32),
+            ],
+            &select,
+            FusedGrid::Groups([r, 1, 1], 512),
+        )?;
+        Ok((
+            metal::storage(out, dev, r * width, DType::U32),
+            Shape::from((r, width)),
+        ))
     }
 
     #[cfg(feature = "cuda")]

@@ -545,6 +545,17 @@ impl BackendStorage for MetalStorage {
     }
 
     fn to_dtype(&self, layout: &Layout, dtype: DType) -> Result<Self> {
+        // Metal has no type for e4m3: kernels of its own (candle-nn's fused ones) read and write its bytes.
+        let e4m3 = match (self.dtype, dtype) {
+            (DType::F32, DType::F8E4M3) => Some("cast_f32_f8e4m3"),
+            (DType::F16, DType::F8E4M3) => Some("cast_f16_f8e4m3"),
+            (DType::F8E4M3, DType::F32) => Some("cast_f8e4m3_f32"),
+            (DType::F8E4M3, DType::F16) => Some("cast_f8e4m3_f16"),
+            _ => None,
+        };
+        if let Some(name) = e4m3 {
+            return self.cast_e4m3(layout, dtype, name);
+        }
         let device = self.device();
         let shape = layout.shape();
         let el_count = shape.elem_count();
@@ -1811,7 +1822,7 @@ impl BackendStorage for MetalStorage {
                 DType::I32 => candle_metal_kernels::copy2d::I32,
                 DType::I16 => candle_metal_kernels::copy2d::I16,
                 DType::U32 => candle_metal_kernels::copy2d::U32,
-                DType::U8 => candle_metal_kernels::copy2d::U8,
+                DType::U8 | DType::F8E4M3 => candle_metal_kernels::copy2d::U8,
                 dtype => crate::bail!("Metal copy2d {dtype:?} not implemented"),
             };
             let encoder = self.device.command_encoder()?;
@@ -1878,7 +1889,7 @@ impl BackendStorage for MetalStorage {
                 DType::BF16 => candle_metal_kernels::unary::strided::copy::BFLOAT,
                 DType::I64 => candle_metal_kernels::unary::strided::copy::I64,
                 DType::U32 => candle_metal_kernels::unary::strided::copy::U32,
-                DType::U8 => candle_metal_kernels::unary::strided::copy::U8,
+                DType::U8 | DType::F8E4M3 => candle_metal_kernels::unary::strided::copy::U8,
                 dtype => crate::bail!("Metal copy_strided {dtype:?} not implemented"),
             };
             let src = buffer_o(&self.buffer, src_l, self.dtype);
@@ -1904,6 +1915,42 @@ impl BackendStorage for MetalStorage {
 }
 
 impl MetalStorage {
+    /// A cast to or from e4m3 by `name`, of a contiguous copy where the layout is strided.
+    fn cast_e4m3(&self, layout: &Layout, dtype: DType, name: &'static str) -> Result<Self> {
+        use candle_metal_kernels::{call_fused, FusedArg, FusedGrid};
+        let device = &self.device;
+        let n = layout.shape().elem_count();
+        if !layout.is_contiguous() {
+            let buffer = device
+                .new_buffer_builder()
+                .with_size_for(n, self.dtype)
+                .with_label("cast_e4m3_contiguous")
+                .build()?;
+            let mut own = Self::new(buffer, device.clone(), n, self.dtype);
+            self.copy_strided_src(&mut own, 0, layout)?;
+            return own.cast_e4m3(&Layout::contiguous(n), dtype, name);
+        }
+        let buffer = device
+            .new_buffer_builder()
+            .with_size_for(n, dtype)
+            .with_label(name)
+            .build()?;
+        let from = layout.start_offset() * self.dtype.size_in_bytes();
+        let encoder = device.command_encoder()?;
+        call_fused(
+            &device.device,
+            &encoder,
+            &device.kernels,
+            name,
+            &[FusedArg::In(&self.buffer, from), FusedArg::Out(&buffer, 0)],
+            &[],
+            FusedGrid::Threads([n, 1, 1]),
+        )
+        .map_err(MetalError::from)?;
+        drop(encoder);
+        Ok(Self::new(buffer, device.clone(), n, dtype))
+    }
+
     pub fn new(buffer: Arc<Buffer>, device: MetalDevice, count: usize, dtype: DType) -> Self {
         Self {
             buffer,

@@ -1212,7 +1212,21 @@ impl QTensor {
                 s.indexed_matmul_t((n_experts, n, k), &lhs, x_rows, &ids, topk, &mut dst)?;
                 Tensor::from_vec(dst, (batch, topk, n), x.device())
             }
-            QStorage::Metal(_) => crate::bail!("indexed_moe_forward is not implemented on Metal"),
+            QStorage::Metal(s) => {
+                let (x, ids) = (x.contiguous()?, ids.contiguous()?);
+                let (xs, xl) = x.storage_and_layout();
+                let (is, il) = ids.storage_and_layout();
+                let (Storage::Metal(xs), Storage::Metal(is)) = (&*xs, &*is) else {
+                    crate::bail!("indexed_moe_forward: Metal weights need Metal inputs")
+                };
+                let (storage, shape) = s.indexed_moe_forward(self.shape(), xs, xl, is, il)?;
+                Ok(crate::tensor::from_storage(
+                    Storage::Metal(storage),
+                    shape,
+                    crate::op::BackpropOp::none(),
+                    false,
+                ))
+            }
         }
     }
 

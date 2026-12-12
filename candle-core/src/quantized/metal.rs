@@ -269,7 +269,7 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            metal_kernel_dtype(self.dtype)?,
+            metal_kernel_dtype(self.dtype),
             hidden,
             hidden * self.dtype.type_size() / self.dtype.block_size(),
             ids_len,
@@ -334,7 +334,7 @@ impl QMetalStorage {
                 device.device(),
                 &encoder,
                 device.kernels(),
-                metal_kernel_dtype(self.dtype)?,
+                metal_kernel_dtype(self.dtype),
                 (1, 1, n, k),
                 storage.buffer(),
                 (layout.start_offset() + batch_id * k) * storage.dtype().size_in_bytes(),
@@ -423,7 +423,7 @@ impl QMetalStorage {
             device.device(),
             &encoder,
             device.kernels(),
-            metal_kernel_dtype(self.dtype)?,
+            metal_kernel_dtype(self.dtype),
             src0_l.dims(),
             &src0_stride,
             &self.buffer,
@@ -434,7 +434,8 @@ impl QMetalStorage {
                 .map(|x| x * DType::F32.size_in_bytes())
                 .collect::<Vec<_>>(),
             storage.buffer(),
-            src1_l.start_offset() * storage.dtype().size_in_bytes(),
+            // The input's own offset: src1_l has its shape alone, and a view starts where its rows do.
+            layout.start_offset() * storage.dtype().size_in_bytes(),
             dst_shape.dims(),
             0,
             &dst,
@@ -444,6 +445,71 @@ impl QMetalStorage {
         let dst_storage =
             crate::MetalStorage::new(dst, device.clone(), dst_shape.elem_count(), DType::F32);
         Ok((dst_storage, dst_shape))
+    }
+
+    /// Each (token, choice)'s product with the expert it chose ([`super::QTensor::indexed_moe_forward`]): the weights
+    /// `(experts, n, k)`, `x` `(T, 1 or topk, k)` f32 and `ids` `(T, topk)` u32, both contiguous; `(T, topk, n)`.
+    pub fn indexed_moe_forward(
+        &self,
+        self_shape: &Shape,
+        x: &MetalStorage,
+        x_l: &Layout,
+        ids: &MetalStorage,
+        ids_l: &Layout,
+    ) -> Result<(MetalStorage, Shape)> {
+        use crate::MetalError;
+        let (experts, n, k) = self_shape.dims3()?;
+        let (tokens, rows, xk) = x_l.shape().dims3()?;
+        let (ids_tokens, topk) = ids_l.shape().dims2()?;
+        if xk != k || ids_tokens != tokens || (rows != 1 && rows != topk) {
+            crate::bail!(
+                "indexed_moe_forward: input {:?} and ids {:?} do not fit weights {self_shape:?}",
+                x_l.shape(),
+                ids_l.shape()
+            )
+        }
+        if !n.is_multiple_of(4) {
+            // The kernels take four rows at a time, and would write past an expert's last into the next choice's.
+            crate::bail!("indexed_moe_forward: experts of {n} rows, not a multiple of 4")
+        }
+        if x.dtype() != DType::F32 || ids.dtype() != DType::U32 {
+            crate::bail!(
+                "indexed_moe_forward: f32 input and u32 ids, got {:?} and {:?}",
+                x.dtype(),
+                ids.dtype()
+            )
+        }
+        if !x_l.is_contiguous() || !ids_l.is_contiguous() {
+            crate::bail!("indexed_moe_forward: the input and ids must be contiguous")
+        }
+        let device = x.device().clone();
+        let shape = Shape::from((tokens, topk, n));
+        let dst = device
+            .new_buffer_builder()
+            .with_size_for(shape.elem_count(), DType::F32)
+            .with_label("indexed_moe")
+            .build()?;
+        let encoder = device.command_encoder()?;
+        candle_metal_kernels::call_quantized_matmul_mv_id(
+            device.device(),
+            &encoder,
+            device.kernels(),
+            metal_kernel_dtype(self.dtype),
+            (experts, n, k),
+            (tokens, rows, topk),
+            n * k / self.dtype.block_size() * self.dtype.type_size(),
+            &self.buffer,
+            (x.buffer(), x_l.start_offset() * DType::F32.size_in_bytes()),
+            (
+                ids.buffer(),
+                ids_l.start_offset() * DType::U32.size_in_bytes(),
+            ),
+            &dst,
+        )
+        .map_err(MetalError::from)?;
+        drop(encoder);
+        let storage = MetalStorage::new(dst, device, shape.elem_count(), DType::F32);
+        Ok((storage, shape))
     }
 
     pub fn data(&self) -> Result<Vec<u8>> {
@@ -487,9 +553,9 @@ fn read_to_vec<T: Clone>(buffer: &Buffer, n: usize) -> Vec<T> {
     slice.to_vec()
 }
 
-/// The Metal kernels' name for a quantized dtype; the IQ quantizations have no Metal kernels.
-fn metal_kernel_dtype(value: GgmlDType) -> Result<candle_metal_kernels::GgmlDType> {
-    let dtype = match value {
+/// The Metal kernels' name for a quantized dtype.
+fn metal_kernel_dtype(value: GgmlDType) -> candle_metal_kernels::GgmlDType {
+    match value {
         GgmlDType::Q4_0 => candle_metal_kernels::GgmlDType::Q4_0,
         GgmlDType::Q4_1 => candle_metal_kernels::GgmlDType::Q4_1,
         GgmlDType::Q5_0 => candle_metal_kernels::GgmlDType::Q5_0,
@@ -505,9 +571,7 @@ fn metal_kernel_dtype(value: GgmlDType) -> Result<candle_metal_kernels::GgmlDTyp
         GgmlDType::F16 => candle_metal_kernels::GgmlDType::F16,
         GgmlDType::F32 => candle_metal_kernels::GgmlDType::F32,
         GgmlDType::BF16 => candle_metal_kernels::GgmlDType::BF16,
-        GgmlDType::IQ4NL | GgmlDType::IQ4XS => {
-            crate::bail!("no Metal kernels for {value:?}, dequantize it first")
-        }
-    };
-    Ok(dtype)
+        GgmlDType::IQ4NL => candle_metal_kernels::GgmlDType::IQ4NL,
+        GgmlDType::IQ4XS => candle_metal_kernels::GgmlDType::IQ4XS,
+    }
 }

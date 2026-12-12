@@ -29,7 +29,8 @@ impl AsRef<ComputeCommandEncoder> for WrappedEncoder<'_> {
 /// Then kernels can just do their op on their single point in the buffer.
 pub(crate) fn linear_split(pipeline: &ComputePipeline, length: usize) -> (MTLSize, MTLSize) {
     let size = length;
-    let width = std::cmp::min(pipeline.max_total_threads_per_threadgroup(), size);
+    // An empty buffer gets no threadgroups.
+    let width = std::cmp::min(pipeline.max_total_threads_per_threadgroup(), size).max(1);
     let count = size.div_ceil(width);
     let thread_group_count = MTLSize {
         width: count,

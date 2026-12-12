@@ -32,6 +32,8 @@ pub mod kv_cache;
 pub mod layer_norm;
 pub mod linear;
 pub mod loss;
+#[cfg(feature = "metal")]
+mod metal;
 pub mod moe;
 pub mod ops;
 pub mod optim;

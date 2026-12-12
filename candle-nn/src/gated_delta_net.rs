@@ -502,6 +502,81 @@ impl candle::CustomOp3 for GatedDeltaNet {
         Ok((CpuStorage::F32(out), Shape::from(n)))
     }
 
+    #[cfg(feature = "metal")]
+    fn metal_fwd(
+        &self,
+        s1: &candle::MetalStorage,
+        l1: &Layout,
+        s2: &candle::MetalStorage,
+        l2: &Layout,
+        s3: &candle::MetalStorage,
+        l3: &Layout,
+    ) -> Result<(candle::MetalStorage, Shape)> {
+        use crate::metal::{self, FusedArg, FusedGrid};
+        use candle::backend::BackendStorage;
+        let what = "gated_delta_net";
+        let GatedDeltaNetConfig {
+            k_heads: hk,
+            v_heads: hv,
+            head_dim: d,
+            eps,
+            scale,
+            gate_silu,
+        } = self.cfg;
+        let rule = match d {
+            64 => "gdn_rule_d64",
+            128 => "gdn_rule_d128",
+            _ => candle::bail!("{what}: no Metal kernel for heads of {d}"),
+        };
+        let dev = s1.device();
+        // The held tensors' storages are read under their locks for the dispatch.
+        let (z_s, z_l) = self.z.storage_and_layout();
+        let (b_s, b_l) = self.dt_bias.storage_and_layout();
+        let (a_s, a_l) = self.a.storage_and_layout();
+        let (n_s, n_l) = self.norm.storage_and_layout();
+        let t = self.t;
+        let n = t * hv * d + hv * d * d;
+        let dst = metal::output(dev, n, DType::F32, what)?;
+        metal::run(
+            dev,
+            rule,
+            &[
+                metal::f32_input(s1, l1, what)?,
+                metal::f32_input(s2, l2, what)?,
+                metal::f32_input(metal::held(&b_s, what)?, b_l, what)?,
+                metal::f32_input(metal::held(&a_s, what)?, a_l, what)?,
+                metal::f32_input(s3, l3, what)?,
+                FusedArg::Out(&dst, 0),
+                FusedArg::Out(&dst, t * hv * d * DType::F32.size_in_bytes()),
+                FusedArg::I32(t as i32),
+                FusedArg::I32(hk as i32),
+                FusedArg::I32(hv as i32),
+                FusedArg::F32(eps),
+                FusedArg::F32(scale),
+            ],
+            &[],
+            // A simdgroup 8 columns of a head.
+            FusedGrid::Simds([hv * d / 8, 1, 1]),
+        )?;
+        if t > 0 {
+            metal::run(
+                dev,
+                "gdn_finish",
+                &[
+                    FusedArg::Out(&dst, 0),
+                    metal::f32_input(metal::held(&z_s, what)?, z_l, what)?,
+                    metal::f32_input(metal::held(&n_s, what)?, n_l, what)?,
+                    FusedArg::I32(d as i32),
+                    FusedArg::F32(eps),
+                    FusedArg::I32(gate_silu as i32),
+                ],
+                &[],
+                FusedGrid::Simds([t * hv, 1, 1]),
+            )?;
+        }
+        Ok((metal::storage(dst, dev, n, DType::F32), Shape::from(n)))
+    }
+
     #[cfg(feature = "cuda")]
     fn cuda_fwd(
         &self,

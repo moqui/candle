@@ -49,3 +49,9 @@ fn hyper_connection_cpu() -> Result<()> {
 fn hyper_connection_cuda() -> Result<()> {
     run(&Device::new_cuda(0)?)
 }
+
+#[cfg(feature = "metal")]
+#[test]
+fn hyper_connection_metal() -> Result<()> {
+    run(&Device::new_metal(0)?)
+}

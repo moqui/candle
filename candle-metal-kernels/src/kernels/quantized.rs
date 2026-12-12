@@ -22,6 +22,30 @@ pub enum GgmlDType {
     F16,
     F32,
     BF16,
+    IQ4NL,
+    IQ4XS,
+}
+
+/// A matrix-vector kernel's threadgroup (its threads, two ways), the rows one takes, and the bytes of threadgroup
+/// memory it needs.
+fn mv_threadgroup(dtype: GgmlDType) -> (usize, usize, usize, usize) {
+    match dtype {
+        GgmlDType::Q4_0
+        | GgmlDType::Q4_1
+        | GgmlDType::Q5_0
+        | GgmlDType::Q5_1
+        | GgmlDType::Q8_0
+        | GgmlDType::Q8_1 => (8, 8, 8, 0),
+        // Fixing a bug in Metal for GGML
+        // https://github.com/ggerganov/llama.cpp/blob/b8109bc0139f15a5b321909f47510b89dca47ffc/ggml-metal.m#L1576
+        GgmlDType::Q2K | GgmlDType::Q3K | GgmlDType::Q5K => (2, 32, 4, 0),
+        GgmlDType::Q4K => (4, 8, 4, 0),
+        GgmlDType::Q6K => (2, 32, 2, 0),
+        // Two simdgroups of two rows each, with the 16 values of the codebook (a float a thread of a simdgroup).
+        GgmlDType::IQ4NL | GgmlDType::IQ4XS => (4, 16, 4, 32 * 4),
+        // Original implem uses rows
+        GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::Q8K | GgmlDType::F32 => (32, 1, 8, 0),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -61,58 +85,7 @@ pub fn call_quantized_matmul_mv_t(
     let r2: u32 = (ne12 / ne02) as u32;
     let r3: u32 = (ne13 / ne03) as u32;
 
-    let (nth0, nth1, align) = match dtype {
-        GgmlDType::Q4_0
-        | GgmlDType::Q4_1
-        | GgmlDType::Q5_0
-        | GgmlDType::Q5_1
-        | GgmlDType::Q8_0
-        | GgmlDType::Q8_1 => {
-            let nth0 = 8;
-            let nth1 = 8;
-            let align = 8;
-            (nth0, nth1, align)
-        }
-        GgmlDType::Q2K => {
-            // Fixing a bug in Metal for GGML
-            // https://github.com/ggerganov/llama.cpp/blob/b8109bc0139f15a5b321909f47510b89dca47ffc/ggml-metal.m#L1576
-            let nth0 = 2;
-            let nth1 = 32;
-            let align = 4;
-            (nth0, nth1, align)
-        }
-        GgmlDType::Q4K => {
-            let nth0 = 4;
-            let nth1 = 8;
-            let align = 4;
-            (nth0, nth1, align)
-        }
-        GgmlDType::Q3K | GgmlDType::Q5K => {
-            let nth0 = 2;
-            let nth1 = 32;
-            let align = 4;
-            (nth0, nth1, align)
-        }
-        GgmlDType::Q6K => {
-            let nth0 = 2;
-            let nth1 = 32;
-            let align = 2;
-            (nth0, nth1, align)
-        }
-        GgmlDType::F16 | GgmlDType::BF16 | GgmlDType::Q8K => {
-            // Original implem uses rows
-            let nth0 = 32;
-            let nth1 = 1;
-            let align = 8;
-            (nth0, nth1, align)
-        }
-        GgmlDType::F32 => {
-            let nth0 = 32;
-            let nth1 = 1;
-            let align = 8;
-            (nth0, nth1, align)
-        }
-    };
+    let (nth0, nth1, align, shared) = mv_threadgroup(dtype);
     let thread_groups_count = MTLSize {
         width: divide(ne01 as usize, align),
         height: ne11 as usize,
@@ -139,6 +112,8 @@ pub fn call_quantized_matmul_mv_t(
         GgmlDType::F16 => "kernel_mul_mv_f16_f32",
         GgmlDType::BF16 => "kernel_mul_mv_bf16_f32",
         GgmlDType::F32 => "kernel_mul_mv_f32_f32",
+        GgmlDType::IQ4NL => "kernel_mul_mv_iq4_nl_f32",
+        GgmlDType::IQ4XS => "kernel_mul_mv_iq4_xs_f32",
     };
 
     let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
@@ -171,8 +146,104 @@ pub fn call_quantized_matmul_mv_t(
             r3
         )
     );
+    if shared > 0 {
+        encoder.set_threadgroup_memory_length(0, shared);
+    }
 
     encoder.dispatch_thread_groups(thread_groups_count, threads_per_threadgroup);
+    Ok(())
+}
+
+/// Each (token, choice)'s product with the expert it chose: the weights `rhs` `(experts, n, k)`, the inputs `lhs`
+/// `(tokens, rows, k)` f32 (`rows` 1, a token's input for all its choices, or `topk`, one each), and `ids` `(tokens,
+/// topk)` u32, into `dst` `(tokens, topk, n)`. `expert_bytes` is an expert's weights' size.
+#[allow(clippy::too_many_arguments)]
+pub fn call_quantized_matmul_mv_id(
+    device: &Device,
+    ep: impl EncoderProvider,
+    kernels: &Kernels,
+    dtype: GgmlDType,
+    (experts, n, k): (usize, usize, usize),
+    (tokens, rows, topk): (usize, usize, usize),
+    expert_bytes: usize,
+    rhs: &Buffer,
+    lhs: (&Buffer, usize),
+    ids: (&Buffer, usize),
+    dst: &Buffer,
+) -> Result<(), MetalKernelError> {
+    let name = match dtype {
+        GgmlDType::Q4_0 => "kernel_mul_mv_id_q4_0_f32",
+        GgmlDType::Q4_1 => "kernel_mul_mv_id_q4_1_f32",
+        GgmlDType::Q5_0 => "kernel_mul_mv_id_q5_0_f32",
+        GgmlDType::Q5_1 => "kernel_mul_mv_id_q5_1_f32",
+        GgmlDType::Q8_0 => "kernel_mul_mv_id_q8_0_f32",
+        GgmlDType::Q2K => "kernel_mul_mv_id_q2_K_f32",
+        GgmlDType::Q3K => "kernel_mul_mv_id_q3_K_f32",
+        GgmlDType::Q4K => "kernel_mul_mv_id_q4_K_f32",
+        GgmlDType::Q5K => "kernel_mul_mv_id_q5_K_f32",
+        GgmlDType::Q6K => "kernel_mul_mv_id_q6_K_f32",
+        GgmlDType::IQ4NL => "kernel_mul_mv_id_iq4_nl_f32",
+        GgmlDType::IQ4XS => "kernel_mul_mv_id_iq4_xs_f32",
+        GgmlDType::F16 => "kernel_mul_mv_id_f16_f32",
+        GgmlDType::F32 => "kernel_mul_mv_id_f32_f32",
+        GgmlDType::BF16 | GgmlDType::Q8_1 | GgmlDType::Q8K => Err(
+            MetalKernelError::UnsupportedDTypeForOp("BF16, Q8_1 or Q8K", "qmatmul of experts"),
+        )?,
+    };
+    let (nth0, nth1, align, shared) = mv_threadgroup(dtype);
+    let pipeline = kernels.load_pipeline(device, Source::Quantized, name)?;
+    let encoder = ep.encoder();
+    let encoder: &ComputeCommandEncoder = encoder.as_ref();
+    encoder.set_compute_pipeline_state(&pipeline);
+    debug_group!(encoder, "qmm_mv_id {name} T={tokens} K={k} N={n}");
+    // The unquantized kernels step by bytes; the others by the shapes.
+    let (nb00, nb01) = match dtype {
+        GgmlDType::F16 => (2, 2 * k),
+        GgmlDType::F32 => (4, 4 * k),
+        _ => (0, 0),
+    };
+    let f = core::mem::size_of::<f32>();
+    set_params!(
+        encoder,
+        (
+            rhs,
+            lhs,
+            Output::new(dst),
+            ids,
+            topk as i64,
+            tokens as i64,
+            (topk * core::mem::size_of::<u32>()) as u64,
+            k as i64,
+            n as i64,
+            experts as i64,
+            nb00 as u64,
+            nb01 as u64,
+            expert_bytes as u64,
+            k as i64,
+            rows as i64,
+            tokens as i64,
+            1i64,
+            f as u64,
+            (k * f) as u64,
+            (rows * k * f) as u64,
+            n as i64,
+            topk as i64,
+            (n * f) as u64
+        )
+    );
+    encoder.set_threadgroup_memory_length(0, shared.max(16));
+    encoder.dispatch_thread_groups(
+        MTLSize {
+            width: divide(n, align),
+            height: 1,
+            depth: tokens * topk,
+        },
+        MTLSize {
+            width: nth0,
+            height: nth1,
+            depth: 1,
+        },
+    );
     Ok(())
 }
 
@@ -243,6 +314,8 @@ pub fn call_quantized_matmul_mm_t(
         GgmlDType::F16 => "kernel_mul_mm_f16_f32",
         GgmlDType::BF16 => "kernel_mul_mm_bf16_f32",
         GgmlDType::F32 => "kernel_mul_mm_f32_f32",
+        GgmlDType::IQ4NL => "kernel_mul_mm_iq4_nl_f32",
+        GgmlDType::IQ4XS => "kernel_mul_mm_iq4_xs_f32",
         GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "qmatmul"))?,
         GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "qmatmul"))?,
     };
@@ -311,6 +384,8 @@ pub fn call_quantized_get_rows(
         GgmlDType::Q4K => "kernel_get_rows_q4_K",
         GgmlDType::Q5K => "kernel_get_rows_q5_K",
         GgmlDType::Q6K => "kernel_get_rows_q6_K",
+        GgmlDType::IQ4NL => "kernel_get_rows_iq4_nl",
+        GgmlDType::IQ4XS => "kernel_get_rows_iq4_xs",
         GgmlDType::Q8_1 => Err(MetalKernelError::UnsupportedDTypeForOp("Q8_1", "get_rows"))?,
         GgmlDType::Q8K => Err(MetalKernelError::UnsupportedDTypeForOp("Q8K", "get_rows"))?,
     };
